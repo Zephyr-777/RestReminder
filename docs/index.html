@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RestReminder · 不打断你的护眼提醒</title>
-<meta name="description" content="RestReminder 是一个常驻 macOS 菜单栏的护眼与休息提醒工具。它用菜单栏那只眼睛、15 秒的四步动作和一份每日播报，把「眨眼、远眺、起身」放进你的日常节奏，而不是弹窗打断你。">
-<meta property="og:title" content="RestReminder · 不打断你的护眼提醒">
-<meta property="og:description" content="用余光提醒你眨眼、远眺、起身的 macOS 菜单栏工具。开源、纯本地、零依赖。">
-<meta property="og:image" content="images/menu-dark.jpg">
+<title>RestReminder 2.0 · 不打断你的 macOS 护眼工作台</title>
+<meta name="description" content="RestReminder 2.0 是一个常驻 macOS 菜单栏的原生护眼与休息提醒工具。拥有 SwiftUI 实时仪表盘、休息前悬浮预热条、智能会议避让、4K Metal 实时呼吸引擎与交互式用眼播报。">
+<meta property="og:title" content="RestReminder 2.0 · 不打断你的 macOS 护眼工作台">
+<meta property="og:description" content="SwiftUI 仪表盘 · 休息前预热条 · 智能防打扰 · 4K Metal 呼吸引擎 · 交互式用眼播报。开源、纯本地、零依赖。">
+<meta property="og:image" content="images/dashboard-v2.jpg">
 <meta name="theme-color" content="#08090d">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0d12'/%3E%3Cellipse cx='16' cy='16' rx='10' ry='6.4' fill='none' stroke='%236BE0CC' stroke-width='1.8'/%3E%3Ccircle cx='16' cy='16' r='3.2' fill='%236BE0CC'/%3E%3C/svg%3E">
 <style>
@@ -301,11 +301,10 @@
 <header id="top">
   <div class="wrap hero">
     <div>
-      <div class="eyebrow">macOS 菜单栏应用 · 开源</div>
+      <div class="eyebrow">macOS 菜单栏应用 · 2.0 全面升级</div>
       <h1>提醒你该忘的三件事，<br>但<em>不打断</em>你正在做的事。</h1>
       <p class="lede">
-        每 15 分钟弹一次窗，第三天就会变成噪音 —— 而人一旦下意识关掉提醒，这套机制就失效了。
-        RestReminder 换了个思路：把提醒放进<strong>余光</strong>里，把休息做成<strong>一段 15 秒的动作</strong>，把你的用眼情况变成一份<strong>每天能看的播报</strong>。
+        每 15 分钟突然弹窗，第三天就会变成噪音。RestReminder 2.0 用<strong>控制中心仪表盘</strong>、<strong>不抢焦点的休息前预热条</strong>、<strong>智能会议避让</strong>、<strong>4K Metal 实时呼吸引擎</strong>与<strong>交互式离线播报</strong>，把护眼真正融进你的日常工作流。
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="#install">开始安装</a>
@@ -316,15 +315,15 @@
         <button class="copy" data-copy="git clone https://github.com/Zephyr-777/RestReminder.git && cd RestReminder && ./install.sh">复制</button>
       </div>
       <div class="chips">
-        <span><i></i>零依赖 · 一条 swiftc</span>
-        <span><i></i>纯本地 · 不发网络请求</span>
-        <span><i></i>MIT 开源</span>
+        <span><i></i>零依赖 · SwiftUI + Metal</span>
+        <span><i></i>纯本地 · 零网络请求</span>
+        <span><i></i>智能会议/全屏避让</span>
         <span><i></i>macOS 13+</span>
-        <span><i></i>v1.2.0</span>
+        <span><i></i>v2.0.0</span>
       </div>
     </div>
     <div class="hero-shot">
-      <img src="images/menu-dark.jpg" alt="RestReminder 菜单截图" width="672" height="653">
+      <img src="images/dashboard-v2.jpg" alt="RestReminder 2.0 控制中心仪表盘截图" width="960" height="1288">
     </div>
   </div>
 </header>
@@ -425,9 +424,13 @@
         </li>
       </ol>
       <div>
-        <div class="shot"><img src="images/micro-break-blink.jpg" alt="微休息第四步：记得多眨眼" width="1350" height="438"></div>
-        <div class="caption">第四步的实拍：图标在「睁眼」与「半闭」之间跳两下</div>
+        <div class="shot"><img src="images/micro-break-v2.jpg" alt="微休息 2.0 全屏指引" width="1600" height="900"></div>
+        <div class="caption">微休息 2.0 实拍：4 步进度指示点、防误触宽限期与底部推迟/跳过胶囊</div>
       </div>
+    </div>
+    <div style="margin-top:34px">
+      <div class="shot"><img src="images/prebreak-banner.jpg" alt="休息前悬浮倒计时预热条" width="1132" height="304"></div>
+      <div class="caption">休息前 15 秒滑入的不抢焦点悬浮预热条：正在打字时可先点 +2分 / +5分，不再手滑取消</div>
     </div>
   </div>
 </section>
@@ -436,31 +439,27 @@
 <section class="reveal">
   <div class="wrap">
     <div class="sec-head">
-      <div class="kicker">大休息</div>
+      <div class="kicker">大休息 · 4K Metal 呼吸引擎</div>
       <h2>你以为自己坐了一小时，其实坐了四小时</h2>
-      <p>到点先播一段全屏呼吸动画，然后落进一段无缝循环的画面 —— 或者直接熄屏，让你必须起身。循环画面不是随手录的视频，是按呼吸节律逐帧渲染的。</p>
+      <p>2.0 搭载原生 Metal 60fps 实时呼吸引擎：按 5.5s 共振 / 4-4-4-4 盒式 / 4-7-8 舒缓三种科学节律同步绽放光晕，并在 22:00 后自动切入低蓝光「琥珀暖夜」护眼主题。</p>
     </div>
     <div class="split">
       <figure>
-        <img src="images/long-break.jpg" alt="大休息全屏提醒" width="1080" height="699">
-        <div class="caption">到点的全屏提醒</div>
+        <img src="images/breath-metal-4k.jpg" alt="4K Metal 呼吸引擎 · 极光青" width="1600" height="900">
+        <div class="caption">日间 · 极光青 4K 实时 GPU 呼吸引擎（5.5s 共振呼吸）</div>
       </figure>
       <figure>
-        <img src="images/rest-loop.jpg" alt="循环休息画面" width="1080" height="699">
-        <div class="caption">落进循环画面，花瓣与光晕对齐到 15 秒循环点</div>
+        <img src="images/breath-amber-night.jpg" alt="4K Metal 呼吸引擎 · 深夜琥珀暖夜" width="1600" height="900">
+        <div class="caption">深夜 · 22:00–06:00 自动切入低蓝光「琥珀暖夜」</div>
       </figure>
     </div>
 
     <div class="now-rest">
-      <div class="cmd-key">⌘B</div>
+      <div class="cmd-key">偏好设置</div>
       <div>
-        <h3>不等倒计时：立即大休</h3>
-        <p>现在就想歇一会儿，不必等到 45 分钟。菜单第一项点下去，立刻走一遍同样的流程 —— 提醒动画 → 循环休息画面 / 熄屏，并且按真实休息记账。</p>
-        <ul>
-          <li>标题里写着这一休多长，跟着「休息时长」设置走</li>
-          <li>熄屏与否仍按你的「强制熄屏」设置，不会在会议上突然黑屏</li>
-          <li>循环画面不可用时，动画播完就收尾，计时照常重新开始</li>
-        </ul>
+        <h3>5 分区原生设置窗 + 智能会议/通话避让</h3>
+        <p>4 套护眼视觉主题、3 种呼吸引导节律、休息前预热时长、防误触宽限期与只读摄像头/麦克风/全屏智能避让，均可在一个现代 macOS 窗口里直观配置。</p>
+        <div class="shot" style="margin-top:16px"><img src="images/settings-v2.jpg" alt="RestReminder 2.0 偏好设置窗口" width="1440" height="1202"></div>
       </div>
     </div>
   </div>
@@ -470,9 +469,19 @@
 <section id="report" class="reveal">
   <div class="wrap">
     <div class="sec-head">
-      <div class="kicker">每日播报</div>
-      <h2>它不评价你，只把你的一天摆出来</h2>
-      <p>App 每秒记一笔「这一秒在干什么」，按天落盘。播报脚本把它渲染成一份单文件 HTML —— 无外链、可离线打开、也能从菜单里一键生成。</p>
+      <div class="kicker">交互式每日播报 v2</div>
+      <h2>它不评价你，只把你的一天与作息摆出来</h2>
+      <p>App 每秒记账落盘为明文 JSON，播报脚本渲染成一份离线单文件 HTML —— 支持深浅色切换、任意日期跳转、近 7 天周报与 14 天 × 24 小时深夜作息热力图。</p>
+    </div>
+    <div class="split" style="margin-bottom:24px">
+      <figure>
+        <img src="images/report-day.jpg" alt="交互式用眼播报 · 今日详情" width="1600" height="1600">
+        <div class="caption">单日详情：24 小时日/夜双色分布、时间构成环形图与行为漏斗</div>
+      </figure>
+      <figure>
+        <img src="images/report-heatmap.jpg" alt="交互式用眼播报 · 深夜热力图与 30 天趋势" width="1600" height="1233">
+        <div class="caption">14 天 × 24 小时作息热力图 + 30 天趋势，一眼看清熬夜聚集窗口</div>
+      </figure>
     </div>
     <div class="report-grid">
       <div class="report-card">
