@@ -1,24 +1,30 @@
 import Cocoa
 import Foundation
 
-// MARK: - Main Entry Point
+// MARK: - Main Entry Point (RestReminder 2.0)
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
-// 调试入口：启动前 `touch /tmp/rr_preview.flag` 即可只播一遍动画且不熄屏。
-// （不用命令行参数 —— 实测 `open --args` 传不进 bundle，argv 里只有可执行文件路径）
+
 logDebug("启动参数: \(CommandLine.arguments)")
+
 let previewFlagPath = "/tmp/rr_preview.flag"
 let previewMicroFlagPath = "/tmp/rr_preview_micro.flag"
+let previewBannerFlagPath = "/tmp/rr_preview_banner.flag"
 let sleepTestFlagPath = "/tmp/rr_sleeptest.flag"
+
 if FileManager.default.fileExists(atPath: previewMicroFlagPath) {
     try? FileManager.default.removeItem(atPath: previewMicroFlagPath)
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-        delegate.presentMicroBreakOverlay()
+        delegate.presentMicroBreakOverlay(isPreview: true)
+    }
+} else if FileManager.default.fileExists(atPath: previewBannerFlagPath) {
+    try? FileManager.default.removeItem(atPath: previewBannerFlagPath)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+        delegate.presentPreBreakBanner(kind: .micro, preview: true)
     }
 } else if FileManager.default.fileExists(atPath: sleepTestFlagPath) {
-    // 完整流程自测：动画走完真的熄屏
     try? FileManager.default.removeItem(atPath: sleepTestFlagPath)
     logDebug("进入熄屏自测：走完整流程（含熄屏）")
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {

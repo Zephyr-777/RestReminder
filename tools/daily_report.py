@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RestReminder 每日播报生成器
+RestReminder 2.0 交互式用眼播报生成器
 
-数据来源（按优先级合并）：
-  1. ~/Library/Application Support/RestReminder/stats/YYYY-MM-DD.json
-     新版 app 实时记账，精确到秒。
-  2. debug.log 回溯估算 —— 只在 1 缺失、或与 1 同一小时互补时使用。
-     老日志只有「在场状态切换」这类事件，时长靠相邻事件的间隔推算，所以是估算。
-
-输出：reports/YYYY-MM-DD.html（单文件，无外链，可离线打开）
+特点：
+  1. 离线单文件 HTML（零外链、零第三方依赖、双击即开）。
+  2. 支持深色 / 浅色 / 跟随系统主题一键切换。
+  3. 内嵌近 30 天完整数据集：支持「今日详情（可切换任意历史日）」「近 7 天周报」「30 天趋势与 24h×14天 深夜热力图」。
+  4. 向下兼容 v1 全部历史统计文件，并展示 v2 新增维度（推迟、早退、智能免打扰避让、眨眼节律、深夜精确秒数）。
 
 用法：
   python3 daily_report.py                    # 今天
-  python3 daily_report.py --date 2026-10-18  # 指定日期
-  python3 daily_report.py --days 30          # 趋势窗口
+  python3 daily_report.py --date 2026-12-21  # 指定日期
+  python3 daily_report.py --days 30          # 趋势窗口（默认 30 天）
 """
 
 import argparse
@@ -26,15 +24,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# ---------- 路径 ----------
-
 HOME = Path.home()
 SUPPORT = HOME / "Library/Application Support/RestReminder"
 STATS_DIR = SUPPORT / "stats"
+SCREENTIME_DIR = SUPPORT / "screentime"
 OUT_DIR = SUPPORT / "reports"
 
-# 旧日志回溯是给「装了新版但那天还没有 stats 文件」的日期兜底的。
-# 新版日志写在 ~/Library/Logs，老版本写在源码目录，两个位置都找一下。
 PROJECT = Path(__file__).resolve().parent.parent
 _LOG_CANDIDATES = [
     HOME / "Library/Logs/RestReminder/debug.log",
@@ -43,12 +38,10 @@ _LOG_CANDIDATES = [
 LOG_PATH = next((p for p in _LOG_CANDIDATES if p.exists()), _LOG_CANDIDATES[0])
 
 WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+EVENT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \+0000: (.*)$")
 
-
-# ---------- 格式化 ----------
 
 def fmt_hm(seconds):
-    """秒 → 3小时12分 / 47分钟 / 18秒"""
     seconds = int(round(seconds))
     if seconds < 60:
         return f"{seconds}秒"
@@ -60,53 +53,37 @@ def fmt_hm(seconds):
     return f"{h}小时{m}分"
 
 
-def fmt_hm_short(seconds):
-    h = seconds / 3600
-    return f"{h:.1f}"
-
-
-def hhmm(text):
-    return text or "--:--"
-
-
-def pct(part, whole, digits=0):
-    if not whole:
-        return 0.0
-    return round(part / whole * 100, digits)
-
-
-# ---------- 数据：老日志回溯 ----------
-
-EVENT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \+0000: (.*)$")
-
-
 def blank_day(date_key):
     return {
         "date": date_key,
         "screen": 0,
         "away": 0,
         "paused": 0,
-        "micro_t": 0, "micro_c": 0, "micro_rest": 0,
-        "long_t": 0, "long_c": 0, "long_rest": 0,
+        "night_screen": 0,
+        "micro_t": 0,
+        "micro_c": 0,
+        "micro_rest": 0,
+        "micro_snoozed": 0,
+        "micro_skipped_early": 0,
+        "long_t": 0,
+        "long_c": 0,
+        "long_rest": 0,
+        "long_snoozed": 0,
+        "long_skipped": 0,
+        "dnd_deferred": 0,
+        "blinks": 0,
         "hourly_screen": [0] * 24,
         "hourly_breaks": [0] * 24,
-        "first": None, "last": None,
-        "longest": 0, "sessions": 0,
+        "first": None,
+        "last": None,
+        "longest": 0,
+        "sessions": 0,
+        "version": 1,
         "source": "none",
     }
 
 
 def parse_log():
-    """把 debug.log 还原成「每天大概用了多久」。
-
-    只认这几类事件，其余行忽略：
-      · 在场判定: focusing → watching / watching → focusing / … → away(...)
-      · 触发微休息全屏提醒 / 微休息结束
-      · 进入循环休息画面 / 循环休息画面结束
-      · 转等待唤醒 / 从熄屏唤醒
-    两事件之间的间隔按当时的状态归属。单个间隔封顶 60 分钟，
-    防止一觉睡到早上被算成连续用眼。
-    """
     if not LOG_PATH.exists():
         return {}
 
@@ -118,7 +95,10 @@ def parse_log():
         m = EVENT_RE.match(line)
         if not m:
             continue
-        ts = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+        try:
+            ts = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
         ts = ts.replace(tzinfo=dt.timezone.utc).astimezone(local_tz)
         events.append((ts, m.group(2)))
 
@@ -142,8 +122,10 @@ def parse_log():
                 hour = prev_ts.hour
 
                 if state in ("focusing", "watching"):
-                    d["screen"] += gap
+                    d["screen"] += int(gap)
                     d["hourly_screen"][hour] += int(gap)
+                    if hour >= 22 or hour < 6:
+                        d["night_screen"] += int(gap)
                     session_run += gap
                     d["longest"] = max(d["longest"], int(session_run))
                     if d["first"] is None:
@@ -158,7 +140,10 @@ def parse_log():
 
         if "在场判定" in msg:
             prev_state = state
-            state = "away" if "away" in msg else msg.split("→ ")[1].split(" ")[0]
+            if "away" in msg:
+                state = "away"
+            elif "→ " in msg:
+                state = msg.split("→ ")[1].split(" ")[0]
             if state in ("focusing", "watching") and prev_ts is not None:
                 if prev_state not in ("focusing", "watching"):
                     key = ts.strftime("%Y-%m-%d")
@@ -175,13 +160,13 @@ def parse_log():
             d = days.setdefault(key, blank_day(key))
             if "自然完成=true" in msg:
                 d["micro_c"] += 1
-        elif "进入循环休息画面" in msg:
+        elif "进入循环休息画面" in msg or "进入呼吸休息画面" in msg:
             state = "long"
             key = ts.strftime("%Y-%m-%d")
             d = days.setdefault(key, blank_day(key))
             d["long_t"] += 1
             d["hourly_breaks"][ts.hour] += 1
-        elif "循环休息画面结束" in msg:
+        elif "循环休息画面结束" in msg or "呼吸休息画面结束" in msg:
             state = "focusing"
             key = ts.strftime("%Y-%m-%d")
             d = days.setdefault(key, blank_day(key))
@@ -193,7 +178,6 @@ def parse_log():
         elif "判定已休息，计时清零" in msg:
             state = "away"
 
-        # 离开屏幕/进入休息就断掉这一「连续用眼」段
         if state not in ("focusing", "watching"):
             session_run = 0
 
@@ -203,8 +187,6 @@ def parse_log():
         d["source"] = "log"
     return days
 
-
-# ---------- 数据：新版实时统计 ----------
 
 def read_stats(date_key):
     path = STATS_DIR / f"{date_key}.json"
@@ -222,23 +204,35 @@ def read_stats(date_key):
     d["micro_t"] = int(raw.get("microTriggered", 0))
     d["micro_c"] = int(raw.get("microCompleted", 0))
     d["micro_rest"] = int(raw.get("microRestSeconds", 0))
+    d["micro_snoozed"] = int(raw.get("microSnoozed", 0))
+    d["micro_skipped_early"] = int(raw.get("microSkippedEarly", 0))
     d["long_t"] = int(raw.get("longTriggered", 0))
     d["long_c"] = int(raw.get("longCompleted", 0))
     d["long_rest"] = int(raw.get("longRestSeconds", 0))
+    d["long_snoozed"] = int(raw.get("longSnoozed", 0))
+    d["long_skipped"] = int(raw.get("longSkipped", 0))
+    d["dnd_deferred"] = int(raw.get("deferredByDNDCount", 0))
+    d["blinks"] = int(raw.get("blinkCount", 0))
+
     hs = raw.get("hourlyScreen") or []
     hb = raw.get("hourlyBreaks") or []
     d["hourly_screen"] = [int(x) for x in hs][:24] + [0] * (24 - len(hs[:24]))
     d["hourly_breaks"] = [int(x) for x in hb][:24] + [0] * (24 - len(hb[:24]))
+
+    night_raw = int(raw.get("nightScreenSeconds", 0))
+    night_bucket = sum(d["hourly_screen"][22:24]) + sum(d["hourly_screen"][0:6])
+    d["night_screen"] = max(night_raw, night_bucket)
+
     d["first"] = raw.get("firstScreenAt")
     d["last"] = raw.get("lastScreenAt")
     d["longest"] = int(raw.get("longestSessionSeconds", 0))
     d["sessions"] = int(raw.get("sessionCount", 0))
+    d["version"] = int(raw.get("version", 1))
     d["source"] = "real" if d["screen"] > 0 else "none"
     return d
 
 
-def merge(real, est):
-    """同一个小时里两份数据各测了一部分，取较大值 —— 相加会重复计。"""
+def merge_day(real, est):
     if real is None:
         return est
     if est is None:
@@ -250,6 +244,7 @@ def merge(real, est):
     m["hourly_screen"] = [max(a, b) for a, b in zip(real["hourly_screen"], est["hourly_screen"])]
     m["screen"] = sum(m["hourly_screen"])
     m["hourly_breaks"] = [max(a, b) for a, b in zip(real["hourly_breaks"], est["hourly_breaks"])]
+    m["night_screen"] = sum(m["hourly_screen"][22:24]) + sum(m["hourly_screen"][0:6])
     m["micro_t"] = max(real["micro_t"], est["micro_t"])
     m["micro_c"] = max(real["micro_c"], est["micro_c"])
     m["micro_rest"] = max(real["micro_rest"], est["micro_rest"])
@@ -266,364 +261,7 @@ def merge(real, est):
     return m
 
 
-# ---------- 派生指标 ----------
-
-def derive(d):
-    screen = d["screen"]
-    rest = d["micro_rest"] + d["long_rest"]
-    away = d["away"]
-
-    breaks_triggered = d["micro_t"] + d["long_t"]
-    breaks_done = d["micro_c"] + d["long_c"]
-    compliance = pct(breaks_done, breaks_triggered) if breaks_triggered else None
-
-    sessions = max(d["sessions"], 1)
-    longest = d["longest"]
-    # 日志回溯出来的 sessions 常偏少（事件稀疏），
-    # 用「总时长 / 最长一段」反推一个下限，避免算出「平均 76 分钟、最长 13 分钟」这种自相矛盾
-    if longest > 0 and screen > longest:
-        sessions = max(sessions, math.ceil(screen / longest))
-    avg_session = screen / sessions if screen else 0
-
-    night = sum(d["hourly_screen"][22:24]) + sum(d["hourly_screen"][0:6])
-    active_span = screen + rest + away
-
-    # 眼疲劳风险指数（0~100，越高越需要警惕）
-    s_time = min(screen / 3600 / 6, 1.0) * 30          # 单日总用眼：6 小时封顶
-    s_streak = min(longest / 60 / 45, 1.0) * 25        # 最长连续用眼：45 分钟封顶
-    if compliance is None:
-        s_rest = 12                                        # 没有休息数据，按中等缺口服
-    else:
-        s_rest = (1 - compliance / 100) * 25
-    s_night = min(night / 3600, 1.0) * 20              # 22:00 后 / 06:00 前
-    score = round(s_time + s_streak + s_rest + s_night)
-
-    if score < 25:
-        grade, color, verdict = "优秀", "#34a853", "眼睛今天被照顾得很好，保持这个节奏。"
-    elif score < 45:
-        grade, color, verdict = "良好", "#4285f4", "整体健康，仍有提升空间。"
-    elif score < 70:
-        grade, color, verdict = "需注意", "#f9ab00", "连续用眼偏长，建议主动打断。"
-    else:
-        grade, color, verdict = "偏疲劳", "#ea4335", "今天眼睛压力较大，尽快补一次长休息。"
-
-    return {
-        "screen": screen, "rest": rest, "away": away,
-        "micro_rest": d["micro_rest"], "long_rest": d["long_rest"],
-        "micro_t": d["micro_t"], "micro_c": d["micro_c"],
-        "long_t": d["long_t"], "long_c": d["long_c"],
-        "breaks_triggered": breaks_triggered, "breaks_done": breaks_done,
-        "compliance": compliance,
-        "avg_session": avg_session, "longest": longest,
-        "sessions": sessions, "night": night,
-        "score": score, "grade": grade, "color": color, "verdict": verdict,
-        "parts": [
-            ("总用眼时长", s_time, 30, f"{fmt_hm(screen)} / 6 小时基准"),
-            ("最长连续用眼", s_streak, 25, fmt_hm(longest)),
-            ("休息缺口", s_rest, 25,
-             f"达成率 {int(round(compliance))}%" if compliance is not None else "无休息记录"),
-            ("夜间用眼", s_night, 20, fmt_hm(night)),
-        ],
-        "active_span": active_span,
-    }
-
-
-# ---------- SVG 组件 ----------
-
-def donut(segments, size=232, thickness=28):
-    """rings segments: [(label, seconds, color)]"""
-    total = sum(s for _, s, _ in segments) or 1
-    r = (size - thickness) / 2
-    c = 2 * math.pi * r
-    cx = cy = size / 2
-
-    out = [
-        f'<svg viewBox="0 0 {size} {size}" width="100%" role="img" aria-label="时间构成">',
-        f'<circle cx="{cx}" cy="{cy}" r="{r:.2f}" fill="none" stroke="#eef1f5" stroke-width="{thickness}"/>',
-    ]
-    offset = 0.0
-    for label, secs, color in segments:
-        if secs <= 0:
-            continue
-        frac = secs / total
-        length = frac * c
-        gap = 3.0 if length > 8 else 0.0
-        draw = max(length - gap, 0.8)
-        out.append(
-            f'<circle cx="{cx}" cy="{cy}" r="{r:.2f}" fill="none" stroke="{color}" '
-            f'stroke-width="{thickness}" '
-            f'stroke-dasharray="{draw:.2f} {c - draw:.2f}" '
-            f'stroke-dashoffset="{-offset:.2f}" '
-            f'transform="rotate(-90 {cx} {cy})">'
-            f'<title>{label} {fmt_hm(secs)}</title></circle>'
-        )
-        offset += length
-    out.append("</svg>")
-    return "".join(out)
-
-
-def bars24(hourly, height=210):
-    """24 小时用眼柱状图，颜色按强度分五档（Google 蓝系）。"""
-    W, H = 760, height
-    pad_l, pad_b, pad_t = 34, 26, 12
-    inner_w = W - pad_l - 6
-    inner_h = H - pad_b - pad_t
-    slot = inner_w / 24
-    bar_w = slot * 0.56
-
-    peak = max(max(hourly), 15 * 60)
-    # 向上取整到 15 分钟，避免刻度出现 47m 这种数字
-    peak = math.ceil(peak / 900) * 900
-
-    steps = [60, 180, 300, 600, 1200, 1800, 2700, 3600, 5400]
-    shades = ["#c9dcfb", "#a8c7fa", "#7aabf7", "#4f8df5", "#1a73e8", "#1557b0"]
-
-    def color_of(v):
-        ratio = v / peak
-        idx = min(len(shades) - 1, int(ratio * (len(shades) - 1) + 0.35))
-        return shades[idx]
-
-    out = [f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" aria-label="每小时用眼时长">']
-
-    # 网格 + 左侧刻度
-    for i in range(4):
-        gy = pad_t + inner_h * i / 3
-        val = peak * (1 - i / 3)
-        out.append(f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{W - 6}" y2="{gy:.1f}" stroke="#eef1f5" stroke-width="1"/>')
-        out.append(
-            f'<text x="{pad_l - 8}" y="{gy + 4:.1f}" text-anchor="end" '
-            f'font-size="11" fill="#9aa0a6">{int(round(val / 60))}m</text>'
-        )
-
-    for h, v in enumerate(hourly):
-        x = pad_l + h * slot + (slot - bar_w) / 2
-        bh = 0 if v <= 0 else max(3.0, inner_h * v / peak)
-        y = pad_t + inner_h - bh
-        out.append(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="5" '
-            f'fill="{color_of(v) if v > 0 else "#eef1f5"}">'
-            f'<title>{h:02d}:00 — {fmt_hm(v)}</title></rect>'
-        )
-        if h % 3 == 0:
-            out.append(
-                f'<text x="{x + bar_w / 2:.1f}" y="{H - 8}" text-anchor="middle" '
-                f'font-size="11" fill="#9aa0a6">{h}</text>'
-            )
-
-    out.append("</svg>")
-    return "".join(out)
-
-
-def trend_chart(points, width=760, height=230):
-    """points: [(label, hours, is_real)]"""
-    W, H = width, height
-    pad_l, pad_r, pad_b, pad_t = 34, 12, 28, 14
-    inner_w = W - pad_l - pad_r
-    inner_h = H - pad_t - pad_b
-
-    vals = [h for _, h, _ in points]
-    peak = max(vals + [1]) * 1.25
-    n = len(points)
-    step = inner_w / max(n - 1, 1)
-
-    def px(i):
-        return pad_l + i * step
-
-    def py(v):
-        return pad_t + inner_h - inner_h * (v / peak)
-
-    out = [f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" aria-label="用眼时长趋势">',
-           '<defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">'
-           '<stop offset="0%" stop-color="#1a73e8" stop-opacity="0.22"/>'
-           '<stop offset="100%" stop-color="#1a73e8" stop-opacity="0"/></linearGradient></defs>']
-
-    for i in range(4):
-        gy = pad_t + inner_h * i / 3
-        val = peak * (1 - i / 3)
-        out.append(f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{W - pad_r}" y2="{gy:.1f}" stroke="#eef1f5"/>')
-        out.append(f'<text x="{pad_l - 8}" y="{gy + 4:.1f}" text-anchor="end" font-size="11" fill="#9aa0a6">{val:.0f}h</text>')
-
-    line = " ".join(f"{px(i):.1f},{py(v):.1f}" for i, (_, v, _) in enumerate(points))
-    area = f"{pad_l},{pad_t + inner_h} " + line + f" {px(n - 1):.1f},{pad_t + inner_h}"
-    out.append(f'<polygon points="{area}" fill="url(#areaGrad)"/>')
-    out.append(f'<polyline points="{line}" fill="none" stroke="#1a73e8" stroke-width="2.5" '
-               f'stroke-linejoin="round" stroke-linecap="round"/>')
-
-    for i, (label, v, is_real) in enumerate(points):
-        fill = "#1a73e8" if is_real else "#ffffff"
-        stroke = "#1a73e8" if is_real else "#a8c7fa"
-        rr = 5.5 if i == n - 1 else 4
-        out.append(
-            f'<circle cx="{px(i):.1f}" cy="{py(v):.1f}" r="{rr}" fill="{fill}" '
-            f'stroke="{stroke}" stroke-width="2"><title>{label} {v:.2f} 小时'
-            f'{"（实测）" if is_real else "（日志估算）"}</title></circle>'
-        )
-        if n <= 16 or i % 2 == 0 or i == n - 1:
-            out.append(f'<text x="{px(i):.1f}" y="{H - 8}" text-anchor="middle" font-size="10.5" '
-                       f'fill="#9aa0a6">{label}</text>')
-
-    out.append("</svg>")
-    return "".join(out)
-
-
-def gauge(score, color, size=210):
-    """半圆仪表盘"""
-    W, H = size, size * 0.66
-    cx, cy = W / 2, H - 12
-    r = W / 2 - 20
-    thickness = 16
-
-    def arc(start_deg, end_deg, stroke, width=thickness, opacity=1.0):
-        a1 = math.radians(start_deg)
-        a2 = math.radians(end_deg)
-        x1, y1 = cx + r * math.cos(a1), cy - r * math.sin(a1)
-        x2, y2 = cx + r * math.cos(a2), cy - r * math.sin(a2)
-        large = 1 if abs(end_deg - start_deg) > 180 else 0
-        return (f'<path d="M {x1:.2f} {y1:.2f} A {r} {r} 0 {large} 0 {x2:.2f} {y2:.2f}" '
-                f'fill="none" stroke="{stroke}" stroke-width="{width}" stroke-linecap="round" '
-                f'opacity="{opacity}"/>')
-
-    ang = 180 * (1 - min(max(score, 0), 100) / 100)
-    out = [f'<svg viewBox="0 0 {W} {H + 16}" width="100%" role="img" aria-label="眼疲劳风险指数">']
-    out.append(arc(180, 0, "#eef1f5", width=thickness + 2))
-    if ang < 179.6:
-        out.append(arc(180, ang, color, width=thickness + 2))
-    # 两端刻度，让「弧有多长」在视觉上有基准
-    out.append(f'<text x="{cx - r - 4}" y="{cy + 16}" text-anchor="middle" font-size="11" fill="#9aa0a6">0</text>')
-    out.append(f'<text x="{cx + r + 4}" y="{cy + 16}" text-anchor="middle" font-size="11" fill="#9aa0a6">100</text>')
-    out.append(f'<text x="{cx}" y="{cy - 38}" text-anchor="middle" font-size="40" '
-               f'font-weight="600" fill="#202124">{score}</text>')
-    out.append(f'<text x="{cx}" y="{cy - 16}" text-anchor="middle" font-size="12" fill="#5f6368">眼疲劳风险指数</text>')
-    out.append("</svg>")
-    return "".join(out)
-
-
-# ---------- 样式 ----------
-
-CSS = """
-:root{
-  --blue:#1a73e8; --blue-d:#1557b0; --green:#34a853; --yellow:#f9ab00;
-  --red:#ea4335; --ink:#202124; --ink-2:#5f6368; --ink-3:#80868b;
-  --line:#e8eaed; --bg:#f8f9fa; --card:#ffffff;
-  --shadow-1:0 1px 2px rgba(60,64,67,.16),0 1px 3px 1px rgba(60,64,67,.08);
-  --shadow-2:0 1px 3px rgba(60,64,67,.14),0 4px 12px 2px rgba(60,64,67,.10);
-  --r-lg:28px; --r-md:18px;
-}
-*{box-sizing:border-box;-webkit-font-smoothing:antialiased}
-body{
-  margin:0;background:var(--bg);color:var(--ink);
-  font-family:'Google Sans','Google Sans Text',Roboto,'Helvetica Neue',
-    -apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB',
-    'Microsoft YaHei',sans-serif;
-  font-size:14px;line-height:1.55;
-}
-.wrap{max-width:1120px;margin:0 auto;padding:40px 24px 72px}
-
-/* 顶部 */
-.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;
-  flex-wrap:wrap;margin-bottom:28px}
-.hero h1{font-size:34px;line-height:1.2;font-weight:400;margin:0 0 6px;
-  letter-spacing:-.6px}
-.hero h1 b{font-weight:600}
-.hero .sub{color:var(--ink-2);font-size:14px}
-.stripe{display:flex;gap:4px;margin-top:14px}
-.stripe i{height:4px;border-radius:2px;display:block}
-.stripe i:nth-child(1){width:52px;background:#4285f4}
-.stripe i:nth-child(2){width:34px;background:#ea4335}
-.stripe i:nth-child(3){width:34px;background:#fbbc04}
-.stripe i:nth-child(4){width:34px;background:#34a853}
-.badge{display:inline-flex;align-items:center;gap:6px;background:#e8f0fe;color:#1967d2;
-  border-radius:100px;padding:6px 14px;font-size:12.5px;font-weight:500}
-
-/* 卡片 */
-.card{background:var(--card);border-radius:var(--r-lg);box-shadow:var(--shadow-1);
-  padding:26px 28px;margin-bottom:20px}
-.card.tight{padding:22px 24px}
-.sec-head{display:flex;align-items:center;gap:10px;margin:34px 0 14px}
-.sec-head .dot{width:10px;height:10px;border-radius:50%}
-.sec-head h2{font-size:19px;font-weight:600;margin:0;letter-spacing:-.2px}
-.sec-head .hint{color:var(--ink-3);font-size:12.5px;margin-left:auto}
-
-.grid{display:grid;gap:20px}
-.g3{grid-template-columns:repeat(3,1fr)}
-.g2{grid-template-columns:1.15fr .85fr}
-.g-kpi{grid-template-columns:repeat(4,1fr)}
-@media(max-width:900px){.g3,.g2,.g-kpi{grid-template-columns:1fr 1fr}}
-@media(max-width:620px){.g3,.g2,.g-kpi{grid-template-columns:1fr}}
-
-/* KPI */
-.kpi{background:var(--card);border-radius:var(--r-md);box-shadow:var(--shadow-1);
-  padding:20px 22px;display:flex;flex-direction:column;gap:6px}
-.kpi .label{font-size:12.5px;color:var(--ink-2);display:flex;align-items:center;gap:6px}
-.kpi .value{font-size:31px;font-weight:500;letter-spacing:-1px;line-height:1.1}
-.kpi .unit{font-size:14px;font-weight:400;color:var(--ink-3);margin-left:2px}
-.kpi .foot{font-size:12px;color:var(--ink-3)}
-.chip{display:inline-block;font-size:11.5px;padding:2px 9px;border-radius:100px;
-  background:#f1f3f4;color:var(--ink-2);font-weight:500}
-.chip.green{background:#e6f4ea;color:#137333}
-.chip.blue{background:#e8f0fe;color:#1967d2}
-.chip.yellow{background:#fef7e0;color:#b06000}
-.chip.red{background:#fce8e6;color:#c5221f}
-
-/* 图例 */
-.legend{display:flex;flex-direction:column;gap:12px;justify-content:center}
-.legend .row{display:flex;align-items:center;gap:10px;font-size:13.5px}
-.legend .sw{width:11px;height:11px;border-radius:3px;flex:none}
-.legend .val{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--ink-2)}
-.legend .val b{color:var(--ink);font-weight:600}
-
-/* 进度条 */
-.bar-row{margin-bottom:16px}
-.bar-row .top{display:flex;justify-content:space-between;font-size:13px;margin-bottom:7px}
-.bar-row .top .n{color:var(--ink-2)}
-.track{height:9px;border-radius:100px;background:#eef1f5;overflow:hidden;display:flex}
-.track i{display:block;height:100%;border-radius:100px}
-
-/* 明细行 */
-.rows .r{display:grid;grid-template-columns:104px 1fr 74px;gap:14px;align-items:center;
-  padding:9px 0;border-bottom:1px solid #f4f5f7;font-size:13px}
-.rows .r:last-child{border-bottom:none}
-.rows .r .k{color:var(--ink-2)}
-.rows .r .v{text-align:right;font-variant-numeric:tabular-nums;font-weight:500}
-
-.note{font-size:12.5px;color:var(--ink-3);margin-top:12px;line-height:1.6}
-.verdict{display:flex;gap:14px;align-items:flex-start;background:#f8f9fa;
-  border-radius:var(--r-md);padding:16px 18px;margin-top:6px}
-.verdict .ico{width:34px;height:34px;border-radius:50%;flex:none;display:flex;
-  align-items:center;justify-content:center;font-size:17px}
-.verdict p{margin:0;font-size:13.5px;color:var(--ink-2)}
-.verdict b{color:var(--ink)}
-.cmp{margin-bottom:20px}
-.cmp:last-child{margin-bottom:4px}
-.cmp .t{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;margin-bottom:8px}
-.cmp .t .n{color:var(--ink-2);font-size:12.5px}
-.cmp .t .n b{color:var(--ink);font-weight:600}
-.cmp .track{margin-top:5px;height:8px}
-.cmp .cap{font-size:11.5px;color:var(--ink-3);margin-top:9px;display:flex;gap:16px}
-.cmp .cap span{display:flex;align-items:center;gap:5px}
-.cmp .cap i{width:8px;height:8px;border-radius:2px;display:inline-block}
-.app-row{display:grid;grid-template-columns:124px 1fr 82px 44px;gap:12px;align-items:center;
-  padding:8px 0;font-size:13px}
-.app-row .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.app-row .bar{height:9px;border-radius:100px;background:#f1f3f4;overflow:hidden;display:block}
-.app-row .bar i{display:block;height:100%;border-radius:100px}
-.app-row .tm{text-align:right;font-variant-numeric:tabular-nums;color:var(--ink-2);font-size:12.5px}
-.app-row .pc{text-align:right;color:var(--ink-3);font-size:12px;font-variant-numeric:tabular-nums}
-footer{color:var(--ink-3);font-size:12px;text-align:center;margin-top:36px;line-height:1.8}
-"""
-
-
-# ---------- 页面 ----------
-
-SCREENTIME_DIR = HOME / "Library/Application Support/RestReminder/screentime"
-
-
 def refresh_screentime(date_key, max_age_min=15):
-    """当天数据一直在变，导出文件太旧就重跑一次读取器；历史日期不再刷新。
-
-    没授权、库被锁、脚本缺失都静默跳过 —— 卡片自己会显示「没读到」的提示，
-    不能因为这一块挂掉整份播报。
-    """
     if date_key != dt.date.today().isoformat():
         return
     out = SCREENTIME_DIR / f"{date_key}.json"
@@ -639,15 +277,17 @@ def refresh_screentime(date_key, max_age_min=15):
     if not script.exists():
         return
     try:
-        subprocess.run([sys.executable, str(script), "--date", date_key],
-                       capture_output=True, timeout=60,
-                       cwd=str(Path(__file__).resolve().parent))
+        subprocess.run(
+            [sys.executable, str(script), "--date", date_key],
+            capture_output=True,
+            timeout=60,
+            cwd=str(Path(__file__).resolve().parent),
+        )
     except (subprocess.SubprocessError, OSError):
         pass
 
 
 def read_screentime(date_key):
-    """Apple 自带「屏幕使用时间」的导出文件；没有就返回 None。"""
     path = SCREENTIME_DIR / f"{date_key}.json"
     if not path.exists():
         return None
@@ -660,376 +300,1002 @@ def read_screentime(date_key):
     return raw
 
 
-def screentime_block(st, day=None):
-    if not st:
-        return """
-    <div class="note" style="display:flex;gap:10px;align-items:flex-start">
-      <span>ℹ️</span>
-      <span>没读到 Apple 自身的屏幕使用时间数据。<br/>
-      运行 <code style="background:#f1f3f4;padding:2px 6px;border-radius:4px">python3 tools/screentime.py</code>
-      并在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里给 WorkBuddy 授权，即可显示分应用明细。</span>
-    </div>"""
+def compute_score(d):
+    screen = d["screen"]
+    longest = d["longest"]
+    bt = d["micro_t"] + d["long_t"]
+    bd = d["micro_c"] + d["long_c"]
+    comp = (bd / bt * 100.0) if bt else None
+    night = d["night_screen"]
 
-    total = st["totalSeconds"]
-    apps = st.get("apps", [])[:6]
-    peak = max((a["seconds"] for a in apps), default=1)
-    shades = ["#1a73e8", "#4285f4", "#669df6", "#8ab4f8", "#aecbfa", "#c9dcfb"]
-
-    rows = ""
-    for i, app in enumerate(apps):
-        w = app["seconds"] / peak * 100
-        rows += f"""
-        <div class="app-row">
-          <span class="nm" title="{app['bundle']}">{app['name']}</span>
-          <span class="bar"><i style="width:{w:.0f}%;background:{shades[min(i, 5)]}"></i></span>
-          <span class="tm">{fmt_hm(app['seconds'])}</span>
-          <span class="pc">{int(round(pct(app['seconds'], total)))}%</span>
-        </div>"""
-
-    meta = []
-    if st.get("appCount"):
-        meta.append(f"{st['appCount']} 个应用")
-    if st.get("switches"):
-        meta.append(f"切换 {st['switches']} 次")
-    if st.get("unlocks"):
-        meta.append(f"解锁 {st['unlocks']} 次")
-    if st.get("firstUnlock"):
-        meta.append(f"首次解锁 {st['firstUnlock']}")
-    meta_txt = " · ".join(meta)
-
-    # 两个口径并排：Apple 分应用前台累加 vs 本工具在场判定
-    compare = ""
-    if day and day.get("screen"):
-        ours = day["screen"]
-        diff = total - ours
-        gap_ratio = abs(diff) / ours * 100 if ours else 0
-        if gap_ratio < 8:
-            judge, tint = "两个口径基本吻合", "#188038"
-        elif diff < 0:
-            judge, tint = "本工具算得更多（含盯着屏幕没操作的时间）", "#b06000"
-        else:
-            judge, tint = "Apple 算得更多（分应用前台累加更细）", "#b06000"
-        compare = f"""
-    <div style="display:flex;gap:12px;align-items:center;margin:12px 0 2px;border-top:1px solid #eef1f5;padding-top:14px">
-      <div style="font-size:11.5px;color:var(--ink-3);letter-spacing:.4px">本工具口径</div>
-      <div style="font-size:15px;font-weight:500;color:var(--ink-2)">{fmt_hm(int(ours))}</div>
-      <div style="flex:1;text-align:right;font-size:12px;color:{tint}">{judge}</div>
-    </div>"""
-
-    return f"""
-    <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;flex-wrap:wrap;gap:8px">
-      <div style="font-size:13px;color:var(--ink-2)">Apple 屏幕使用时间 · 分应用明细</div>
-      <div style="font-size:12px;color:var(--ink-3)">{meta_txt}</div>
-    </div>
-    <div style="display:flex;align-items:baseline;gap:8px">
-      <span style="font-size:30px;font-weight:500;letter-spacing:-1px">{total/3600:.1f}</span>
-      <span style="font-size:14px;color:var(--ink-3)">小时 · 系统口径</span>
-    </div>
-    {compare}
-    <div style="margin-top:14px">{rows}</div>
-    <div class="note">数据来自 macOS 的 knowledgeC 使用记录，只读不改。Apple 按「应用处于前台」逐段累加，
-    本工具按「是否在场」判定，两者天然有差：看视频、开会、长时间读文档时手不动，本工具照算，
-    Apple 则可能因为切到后台而少算。</div>"""
+    s_time = min(screen / 3600.0 / 6.0, 1.0) * 30.0
+    s_streak = min(longest / 60.0 / 45.0, 1.0) * 25.0
+    s_rest = 12.0 if comp is None else (1.0 - comp / 100.0) * 25.0
+    s_night = min(night / 3600.0, 1.0) * 20.0
+    score = int(round(s_time + s_streak + s_rest + s_night))
+    return score, {
+        "time": round(s_time, 1),
+        "streak": round(s_streak, 1),
+        "rest": round(s_rest, 1),
+        "night": round(s_night, 1),
+    }, comp
 
 
-def compare_block(d, recent):
-    """今日 vs 近 7 天日均：两根横条并排，比数字更好读"""
-    def mean(xs):
-        xs = [x for x in xs if x is not None]
-        return sum(xs) / len(xs) if xs else None
+def build_payload(target_date, days_window, log_days):
+    records = []
+    for i in range(days_window - 1, -1, -1):
+        d0 = target_date - dt.timedelta(days=i)
+        key = d0.isoformat()
+        real = read_stats(key)
+        est = log_days.get(key)
+        merged = merge_day(real, est) or blank_day(key)
+        st = read_screentime(key)
+        score, parts, comp = compute_score(merged)
 
-    metrics = [
-        ("用眼时长", d["screen"] / 3600, mean([r["screen"] / 3600 for r in recent]),
-         lambda v: f"{v:.1f} 小时", "#1a73e8"),
-        ("眼疲劳风险指数", d["score"], mean([r["score"] for r in recent]),
-         lambda v: f"{v:.0f}", d["color"]),
-        ("休息达成率", d["compliance"], mean([r["compliance"] for r in recent]),
-         lambda v: f"{v:.0f}%", "#34a853"),
-    ]
+        merged["weekday"] = WEEKDAY_CN[d0.weekday()]
+        merged["shortDate"] = d0.strftime("%m/%d")
+        merged["labelDate"] = d0.strftime("%Y年%m月%d日")
+        merged["score"] = score
+        merged["parts"] = parts
+        merged["compliance"] = round(comp, 1) if comp is not None else None
+        merged["screentime"] = st
+        records.append(merged)
 
-    out = []
-    for name, today_v, avg_v, fmt, color in metrics:
-        if today_v is None and avg_v is None:
-            continue
-        scale = max(today_v or 0, avg_v or 0) or 1
-        w1 = (today_v or 0) / scale * 100
-        w2 = (avg_v or 0) / scale * 100
-        t_txt = fmt(today_v) if today_v is not None else "--"
-        a_txt = fmt(avg_v) if avg_v is not None else "--"
-        out.append(f"""
-        <div class="cmp">
-          <div class="t"><span>{name}</span>
-            <span class="n">今日 <b>{t_txt}</b> · 近 7 天 {a_txt}</span></div>
-          <div class="track"><i style="width:{w1:.0f}%;background:{color}"></i></div>
-          <div class="track"><i style="width:{w2:.0f}%;background:#dadce0"></i></div>
-          <div class="cap"><span><i style="background:{color}"></i>今日</span>
-            <span><i style="background:#dadce0"></i>近 7 天日均</span></div>
-        </div>""")
-    return "".join(out)
+    return {
+        "targetDate": target_date.isoformat(),
+        "generatedAt": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "days": records,
+    }
 
 
-def build_html(day, derived, trend_points, date_obj, source_note, recent, screentime=None):
-    weekday = WEEKDAY_CN[date_obj.weekday()]
-    d = derived
-    total_span = max(d["active_span"], 1)
-
-    segs = [
-        ("屏幕用眼", d["screen"], "#1a73e8"),
-        ("大休息", d["long_rest"], "#34a853"),
-        ("微休息", d["micro_rest"], "#8ab4f8"),
-        ("离开 / 未用眼", d["away"], "#dadce0"),
-    ]
-    segs = [s for s in segs if s[1] > 0] or [("暂无数据", 1, "#eef1f5")]
-
-    legend_rows = "".join(
-        f'<div class="row"><span class="sw" style="background:{c}"></span>'
-        f'<span>{label}</span><span class="val"><b>{fmt_hm(sec)}</b> · {pct(sec, sum(s[1] for s in segs), 1)}%</span></div>'
-        for label, sec, c in segs
-    )
-
-    kpis = f"""
-    <div class="kpi">
-      <div class="label">🖥️ 屏幕使用时间</div>
-      <div class="value">{d['screen']/3600:.1f}<span class="unit">小时</span></div>
-      <div class="foot">首次 {hhmm(day['first'])} · 末次 {hhmm(day['last'])}</div>
-    </div>
-    <div class="kpi">
-      <div class="label">☕️ 休息总时长</div>
-      <div class="value">{d['rest']/60:.0f}<span class="unit">分钟</span></div>
-      <div class="foot">微休 {fmt_hm(d['micro_rest'])} · 大休 {fmt_hm(d['long_rest'])}</div>
-    </div>
-    <div class="kpi">
-      <div class="label">⏱️ 平均连续用眼</div>
-      <div class="value">{d['avg_session']/60:.0f}<span class="unit">分钟</span></div>
-      <div class="foot">共 {d['sessions']} 段 · 最长 {fmt_hm(d['longest'])}</div>
-    </div>
-    <div class="kpi">
-      <div class="label">✅ 休息达成率</div>
-      <div class="value">{int(round(d['compliance'])) if d['compliance'] is not None else '--'}<span class="unit">%</span></div>
-      <div class="foot">{d['breaks_done']} / {d['breaks_triggered']} 次完整休息</div>
-    </div>
-    """
-
-    def compliance_chip(v):
-        if v is None:
-            return '<span class="chip">无记录</span>'
-        v = int(round(v))
-        if v >= 85:
-            return f'<span class="chip green">{v}%</span>'
-        if v >= 60:
-            return f'<span class="chip blue">{v}%</span>'
-        if v >= 35:
-            return f'<span class="chip yellow">{v}%</span>'
-        return f'<span class="chip red">{v}%</span>'
-
-    micro_rate = pct(d["micro_c"], d["micro_t"]) if d["micro_t"] else None
-    long_rate = pct(d["long_c"], d["long_t"]) if d["long_t"] else None
-
-    def bar_block(title, done, total, rate, color):
-        width = rate if rate is not None else 0
-        return f"""
-        <div class="bar-row">
-          <div class="top"><span>{title}</span>
-            <span class="n">{done} / {total} 次 {compliance_chip(rate)}</span></div>
-          <div class="track"><i style="width:{width}%;background:{color}"></i></div>
-        </div>"""
-
-    parts_rows = ""
-    for name, got, cap, note in d["parts"]:
-        val = got / cap * 100
-        color = "#34a853" if val < 40 else ("#f9ab00" if val < 70 else "#ea4335")
-        parts_rows += f"""
-        <div class="bar-row">
-          <div class="top"><span>{name}</span><span class="n">{note} · 得分 {got:.0f}/{cap}</span></div>
-          <div class="track"><i style="width:{val:.0f}%;background:{color}"></i></div>
-        </div>"""
-
-    hourly = day["hourly_screen"]
-
-    return f"""<!DOCTYPE html>
+HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>用眼播报 · {date_obj.strftime('%Y年%m月%d日')}</title>
-<style>{CSS}</style>
+<title>RestReminder 2.0 · 用眼播报</title>
+<style>
+:root {
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-2: #eef2f7;
+  --ink: #171c26;
+  --ink-2: #525d70;
+  --ink-3: #838fa3;
+  --line: rgba(23, 28, 38, 0.08);
+  --accent: #0ea5a0;
+  --accent-soft: rgba(14, 165, 160, 0.13);
+  --blue: #2563eb;
+  --amber: #e68a1e;
+  --amber-soft: rgba(230, 138, 30, 0.14);
+  --green: #16a34a;
+  --red: #dc2626;
+  --shadow: 0 2px 10px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --r-lg: 22px;
+  --r-md: 14px;
+}
+
+[data-theme="dark"] {
+  --bg: #0b0f17;
+  --surface: #131925;
+  --surface-2: #1a2232;
+  --ink: #f1f5f9;
+  --ink-2: #9aa7bd;
+  --ink-3: #68768f;
+  --line: rgba(255, 255, 255, 0.08);
+  --accent: #5eead4;
+  --accent-soft: rgba(94, 234, 212, 0.14);
+  --blue: #60a5fa;
+  --amber: #f5b461;
+  --amber-soft: rgba(245, 180, 97, 0.15);
+  --green: #4ade80;
+  --red: #f87171;
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+
+* { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+  transition: background .25s ease, color .25s ease;
+}
+
+.wrap { max-width: 1140px; margin: 0 auto; padding: 32px 24px 72px; }
+
+/* 顶栏 */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap; margin-bottom: 24px;
+}
+.brand h1 {
+  margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.5px;
+  display: flex; align-items: center; gap: 10px;
+}
+.brand .ver {
+  font-size: 11px; font-weight: 600; color: var(--accent);
+  background: var(--accent-soft); padding: 3px 9px; border-radius: 999px;
+}
+.brand .sub { color: var(--ink-2); font-size: 13px; margin-top: 4px; }
+
+.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+.seg-tabs {
+  display: inline-flex; background: var(--surface); padding: 4px;
+  border-radius: 12px; border: 1px solid var(--line); box-shadow: var(--shadow);
+}
+.seg-tabs button {
+  border: none; background: transparent; color: var(--ink-2);
+  padding: 7px 14px; border-radius: 9px; font-size: 13px; font-weight: 500;
+  cursor: pointer; transition: all .18s ease;
+}
+.seg-tabs button.active {
+  background: var(--accent-soft); color: var(--accent); font-weight: 600;
+}
+
+.icon-btn {
+  border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+  padding: 8px 12px; border-radius: 11px; font-size: 12.5px; font-weight: 500;
+  cursor: pointer; box-shadow: var(--shadow); display: inline-flex; align-items: center; gap: 6px;
+}
+.icon-btn:hover { border-color: var(--accent); }
+
+/* 日期选择器 */
+.day-nav {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; padding: 12px 18px; margin-bottom: 20px; box-shadow: var(--shadow);
+}
+.day-nav .left { display: flex; align-items: center; gap: 10px; }
+.day-nav select {
+  background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 9px; padding: 6px 10px; font-size: 13.5px; font-weight: 600;
+}
+.nav-arrow {
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink);
+  width: 30px; height: 30px; border-radius: 8px; cursor: pointer; font-weight: 600;
+}
+.nav-arrow:disabled { opacity: 0.35; cursor: not-allowed; }
+.grade-pill {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 5px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+}
+
+/* 栅格与卡片 */
+.grid { display: grid; gap: 16px; margin-bottom: 18px; }
+.g4 { grid-template-columns: repeat(4, 1fr); }
+.g2 { grid-template-columns: 1.15fr 0.85fr; }
+.g2-eq { grid-template-columns: 1fr 1fr; }
+@media (max-width: 920px) { .g4, .g2, .g2-eq { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 620px) { .g4, .g2, .g2-eq { grid-template-columns: 1fr; } }
+
+.card {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-lg); padding: 22px 24px; box-shadow: var(--shadow);
+}
+.card-title {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 14px;
+}
+.card-title h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.card-title .meta { font-size: 12px; color: var(--ink-3); }
+
+/* KPI */
+.kpi {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md); padding: 18px 20px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 5px;
+}
+.kpi .label { font-size: 12px; color: var(--ink-2); }
+.kpi .val { font-size: 29px; font-weight: 650; letter-spacing: -0.8px; font-variant-numeric: tabular-nums; }
+.kpi .unit { font-size: 13px; font-weight: 400; color: var(--ink-3); margin-left: 3px; }
+.kpi .foot { font-size: 12px; color: var(--ink-3); }
+
+/* 标签组 */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+  background: var(--surface-2); color: var(--ink-2);
+}
+.chip b { color: var(--ink); }
+
+/* 进度条 */
+.bar-row { margin-bottom: 14px; }
+.bar-row .top { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
+.bar-row .top .sub { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.track { height: 9px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.track i { display: block; height: 100%; border-radius: 999px; transition: width .35s ease; }
+
+/* 图例 */
+.legend { display: flex; flex-direction: column; gap: 11px; justify-content: center; }
+.legend .row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.legend .sw { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+.legend .val { margin-left: auto; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.legend .val b { color: var(--ink); }
+
+/* 24小时柱图与热力图 */
+.tooltip-box {
+  position: fixed; pointer-events: none; z-index: 999;
+  background: rgba(15, 23, 42, 0.94); color: #f8fafc;
+  padding: 7px 11px; border-radius: 9px; font-size: 12px; line-height: 1.45;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35); opacity: 0; transition: opacity .12s ease;
+  white-space: nowrap;
+}
+
+.heatmap-wrap { overflow-x: auto; }
+.heatmap {
+  display: grid; grid-template-columns: 74px repeat(24, minmax(22px, 1fr)) 54px;
+  gap: 4px; align-items: center; min-width: 720px;
+}
+.hm-head { font-size: 10.5px; color: var(--ink-3); text-align: center; font-variant-numeric: tabular-nums; }
+.hm-head.night { color: var(--amber); font-weight: 600; }
+.hm-date {
+  font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums;
+  cursor: pointer; padding: 3px 6px; border-radius: 6px;
+}
+.hm-date:hover { background: var(--accent-soft); color: var(--accent); }
+.hm-cell {
+  height: 22px; border-radius: 5px; cursor: pointer;
+  transition: transform .12s ease, outline .12s ease;
+}
+.hm-cell:hover { transform: scale(1.16); outline: 1.5px solid var(--accent); z-index: 2; }
+.hm-sum { font-size: 11.5px; color: var(--ink-2); text-align: right; font-variant-numeric: tabular-nums; }
+
+/* 应用列表 */
+.app-row {
+  display: grid; grid-template-columns: 128px 1fr 82px 44px;
+  gap: 12px; align-items: center; padding: 7px 0; font-size: 13px;
+}
+.app-row .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-row .bar { height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.app-row .bar i { display: block; height: 100%; border-radius: 999px; }
+.app-row .tm { text-align: right; color: var(--ink-2); font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.app-row .pc { text-align: right; color: var(--ink-3); font-variant-numeric: tabular-nums; font-size: 12px; }
+
+/* 洞察卡片 */
+.insight-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+@media (max-width: 700px) { .insight-list { grid-template-columns: 1fr; } }
+.insight {
+  background: var(--surface-2); border-radius: 13px; padding: 14px 16px;
+  display: flex; gap: 11px; align-items: flex-start;
+}
+.insight .ico { font-size: 18px; line-height: 1.2; }
+.insight b { display: block; font-size: 13px; margin-bottom: 3px; }
+.insight p { margin: 0; font-size: 12.5px; color: var(--ink-2); }
+
+.note { font-size: 12px; color: var(--ink-3); margin-top: 10px; line-height: 1.6; }
+footer { text-align: center; color: var(--ink-3); font-size: 12px; margin-top: 34px; line-height: 1.8; }
+.hidden { display: none !important; }
+</style>
 </head>
 <body>
+<div class="tooltip-box" id="tip"></div>
 <div class="wrap">
 
-  <div class="hero">
-    <div>
-      <h1>每日<b>用眼播报</b></h1>
-      <div class="sub">{date_obj.strftime('%Y年%m月%d日')} · {weekday} · data from RestReminder</div>
-      <div class="stripe"><i></i><i></i><i></i><i></i></div>
+  <div class="topbar">
+    <div class="brand">
+      <h1>用眼健康播报 <span class="ver">RestReminder 2.0</span></h1>
+      <div class="sub" id="genSub"></div>
     </div>
-    <div class="badge">
-      <span style="width:8px;height:8px;border-radius:50%;background:{d['color']};display:inline-block"></span>
-      用眼状态 · {d['grade']}
-    </div>
-  </div>
-
-  <!-- ---------- 一、屏幕使用时间 ---------- -->
-  <div class="sec-head">
-    <span class="dot" style="background:#1a73e8"></span>
-    <h2>一、屏幕使用时间</h2>
-    <span class="hint">每小时用眼强度（悬停看明细）</span>
-  </div>
-
-  <div class="grid g-kpi" style="margin-bottom:20px">{kpis}</div>
-
-  <div class="card">
-    {bars24(hourly)}
-    <div class="note">{source_note}</div>
-  </div>
-
-  <div class="card">
-    {screentime_block(screentime, day)}
-  </div>
-
-  <!-- ---------- 二、休息时间 ---------- -->
-  <div class="sec-head">
-    <span class="dot" style="background:#34a853"></span>
-    <h2>二、休息时间</h2>
-    <span class="hint">一天里的时间是怎么分配掉的</span>
-  </div>
-
-  <div class="grid g2">
-    <div class="card">
-      <div style="display:flex;gap:26px;align-items:center;flex-wrap:wrap">
-        <div style="flex:0 0 232px;max-width:232px">{donut(segs)}</div>
-        <div class="legend" style="flex:1;min-width:220px">{legend_rows}</div>
+    <div class="controls">
+      <div class="seg-tabs" id="tabBar">
+        <button class="active" data-tab="day">今日详情</button>
+        <button data-tab="week">近 7 天周报</button>
+        <button data-tab="month">30 天与深夜热力图</button>
       </div>
+      <button class="icon-btn" id="themeBtn">🌓 切换主题</button>
     </div>
-    <div class="card">
-      <div style="font-size:13px;color:var(--ink-2);margin-bottom:16px">双轨休息执行情况</div>
-      {bar_block("🌱 微休息（每 15 分钟 / 15 秒）", d['micro_c'], d['micro_t'], micro_rate, "#8ab4f8")}
-      {bar_block("☕️ 大休息（每 45 分钟）", d['long_c'], d['long_t'], long_rate, "#34a853")}
-      <div class="rows" style="margin-top:8px">
-        <div class="r"><span class="k">累计休息</span>
-          <span style="color:var(--ink-3);font-size:12px">占活跃时段 {pct(d['rest'], total_span)}%</span>
-          <span class="v">{fmt_hm(d['rest'])}</span></div>
-        <div class="r"><span class="k">未用眼时长</span>
-          <span style="color:var(--ink-3);font-size:12px">熄屏 / 锁屏 / 离开座位</span>
-          <span class="v">{fmt_hm(d['away'])}</span></div>
+  </div>
+
+  <!-- ========== TAB 1: 单日详情 ========== -->
+  <section id="tab-day">
+    <div class="day-nav">
+      <div class="left">
+        <button class="nav-arrow" id="prevDayBtn" title="前一天">‹</button>
+        <select id="daySelect"></select>
+        <button class="nav-arrow" id="nextDayBtn" title="后一天">›</button>
+        <span id="dayWeekday" style="color:var(--ink-2);font-size:13px"></span>
       </div>
+      <div id="dayGradeBadge" class="grade-pill"></div>
     </div>
-  </div>
 
-  <!-- ---------- 三、用眼状态 ---------- -->
-  <div class="sec-head">
-    <span class="dot" style="background:{d['color']}"></span>
-    <h2>三、用眼状态</h2>
-    <span class="hint">由时长、连续性、休息达成率、时段四项加权</span>
-  </div>
+    <div class="grid g4" id="dayKpis"></div>
 
-  <div class="grid g2">
-    <div class="card">
-      <div style="display:flex;gap:24px;align-items:center;flex-wrap:wrap">
-        <div style="flex:0 0 210px;max-width:210px">{gauge(d['score'], d['color'])}</div>
-        <div style="flex:1;min-width:200px">
-          <div style="font-size:26px;font-weight:500;color:{d['color']};letter-spacing:-.5px">{d['grade']}</div>
-          <div class="verdict" style="margin-top:10px">
-            <div class="ico" style="background:{d['color']}1a;color:{d['color']}">👁️</div>
-            <p>{d['verdict']}</p>
-          </div>
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-title">
+        <h3>24 小时用眼强度分布</h3>
+        <span class="meta">青蓝 = 日间用眼 · 琥珀 = 深夜用眼（22:00–06:00）· 悬停看明细</span>
+      </div>
+      <div id="dayBars24"></div>
+      <div class="note" id="daySourceNote"></div>
+    </div>
+
+    <div class="grid g2">
+      <div class="card">
+        <div class="card-title">
+          <h3>一天的时间构成</h3>
+          <span class="meta">屏幕用眼 / 大休 / 微休 / 离开</span>
+        </div>
+        <div style="display:flex;gap:24px;align-items:center;flex-wrap:wrap">
+          <div style="flex:0 0 216px;max-width:216px" id="dayDonut"></div>
+          <div class="legend" style="flex:1;min-width:200px" id="dayLegend"></div>
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h3>双轨护眼执行与行为漏斗</h3>
+          <span class="meta">微休息 + 大休息 + 眨眼节律</span>
+        </div>
+        <div id="dayBreakBars"></div>
+        <div class="chips" id="dayBehaviorChips"></div>
+      </div>
     </div>
+
+    <div class="grid g2">
+      <div class="card">
+        <div class="card-title">
+          <h3>眼疲劳风险指数</h3>
+          <span class="meta">总时长 30 / 连续 25 / 休息缺口 25 / 深夜 20</span>
+        </div>
+        <div style="display:flex;gap:22px;align-items:center;flex-wrap:wrap">
+          <div style="flex:0 0 200px;max-width:200px" id="dayGauge"></div>
+          <div style="flex:1;min-width:210px" id="dayRiskParts"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h3>当日 vs 近 7 天日均</h3>
+          <span class="meta">横向基准对照</span>
+        </div>
+        <div id="dayCompare"></div>
+      </div>
+    </div>
+
+    <div class="card" id="dayScreenTimeCard"></div>
+  </section>
+
+  <!-- ========== TAB 2: 近 7 天周报 ========== -->
+  <section id="tab-week" class="hidden">
+    <div class="grid g4" id="weekKpis"></div>
+
+    <div class="grid g2-eq">
+      <div class="card">
+        <div class="card-title">
+          <h3>近 7 天日间 vs 深夜用眼</h3>
+          <span class="meta">堆叠展示每日熬夜占比 · 点击柱子跳转当日</span>
+        </div>
+        <div id="weekStackChart"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <h3>近 7 天风险指数与休息达成率</h3>
+          <span class="meta">越低越健康（风险）· 越高越护眼（达成率）</span>
+        </div>
+        <div id="weekRiskChart"></div>
+      </div>
+    </div>
+
     <div class="card">
-      <div style="font-size:13px;color:var(--ink-2);margin-bottom:16px">风险构成（分数越高越该警惕）</div>
-      {parts_rows}
+      <div class="card-title">
+        <h3>本周用眼节奏洞察</h3>
+        <span class="meta">基于最近 7 天真实本机数据自动归纳</span>
+      </div>
+      <div class="insight-list" id="weekInsights"></div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
-    <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px">
-      <div style="font-size:13px;color:var(--ink-2)">近 {len(trend_points)} 天用眼时长趋势</div>
-      <div style="font-size:12px;color:var(--ink-3)">实心 = 新版实测 · 空心 = 旧日志估算</div>
+  <!-- ========== TAB 3: 30 天趋势与深夜热力图 ========== -->
+  <section id="tab-month" class="hidden">
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-title">
+        <h3>近 14 天 × 24 小时作息与深夜用眼热力图</h3>
+        <span class="meta">点击任意日期可跳转至当日详情 · 22:00–05:00 以暖琥珀高亮</span>
+      </div>
+      <div class="heatmap-wrap" id="circadianHeatmap"></div>
     </div>
-    {trend_chart(trend_points)}
-  </div>
 
-  <div class="card">
-    <div style="font-size:13px;color:var(--ink-2);margin-bottom:20px">今日 vs 近 7 天日均</div>
-    {compare_block(d, recent)}
-  </div>
+    <div class="card">
+      <div class="card-title">
+        <h3>近 30 天用眼时长趋势</h3>
+        <span class="meta">实心点 = 实时秒级统计 · 空心点 = 日志估算 · 点击节点查看当日</span>
+      </div>
+      <div id="monthTrend"></div>
+      <div class="note">口径升级说明：RestReminder 2.0 修复了旧版中「早退跳过微休息仍重置最长连续用眼」的问题，因此升级后的「最长连续用眼」与风险评分将更真实反映连续盯屏负荷。</div>
+    </div>
+  </section>
 
   <footer>
-    RestReminder · 数据采集自本机，不上传任何服务器<br/>
-    统计口径：屏幕用眼 = 判定为「人正在看屏幕」的秒数（含视频/会议）；休息 = 微休息与大休息的实际停留时长
+    RestReminder 2.0 · 全部数据 100% 本地采集与渲染，零网络上传<br/>
+    统计口径：屏幕用眼 = 判定为在场用眼的秒数（含视频/会议）；深夜用眼 = 22:00–06:00 累计用眼
   </footer>
 </div>
+
+<script>
+const DATA = __PAYLOAD_JSON__;
+
+// ---------- 主题切换 ----------
+const root = document.documentElement;
+function applyTheme(t) {
+  root.setAttribute("data-theme", t);
+  localStorage.setItem("rr_report_theme", t);
+  document.getElementById("themeBtn").textContent = t === "dark" ? "☀️ 浅色模式" : "🌙 深色模式";
+}
+(function initTheme() {
+  const saved = localStorage.getItem("rr_report_theme");
+  const prefDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  applyTheme(saved || (prefDark ? "dark" : "light"));
+})();
+document.getElementById("themeBtn").addEventListener("click", () => {
+  applyTheme(root.getAttribute("data-theme") === "dark" ? "light" : "dark");
+});
+
+// ---------- 格式化与工具 ----------
+function fmtHM(sec) {
+  sec = Math.round(sec || 0);
+  if (sec < 60) return sec + "秒";
+  const mTotal = Math.floor(sec / 60);
+  const h = Math.floor(mTotal / 60);
+  const m = mTotal % 60;
+  if (h === 0) return m + "分钟";
+  if (m === 0) return h + "小时";
+  return h + "小时" + m + "分";
+}
+function fmtH(sec) { return ((sec || 0) / 3600).toFixed(1); }
+function pct(a, b) { return b ? Math.round((a / b) * 100) : 0; }
+function gradeInfo(score) {
+  if (score < 25) return { grade: "优秀", color: "#16a34a", bg: "rgba(22,163,74,0.14)", msg: "今天眼睛得到了很好的照顾，保持这个节奏。" };
+  if (score < 45) return { grade: "良好", color: "#2563eb", bg: "rgba(37,99,235,0.14)", msg: "整体健康，继续稳住微休息达成率。" };
+  if (score < 70) return { grade: "需注意", color: "#e68a1e", bg: "rgba(230,138,30,0.15)", msg: "连续用眼或深夜用眼偏多，建议多配合预热条休息。" };
+  return { grade: "偏疲劳", color: "#dc2626", bg: "rgba(220,38,38,0.15)", msg: "今天眼部负荷偏高，建议尽快补一次完整大休息。" };
+}
+
+// 悬停提示
+const tipEl = document.getElementById("tip");
+function bindTips(container) {
+  container.querySelectorAll("[data-tip]").forEach(el => {
+    el.addEventListener("mouseenter", e => {
+      tipEl.innerHTML = el.getAttribute("data-tip");
+      tipEl.style.opacity = "1";
+    });
+    el.addEventListener("mousemove", e => {
+      const x = Math.min(window.innerWidth - tipEl.offsetWidth - 14, e.clientX + 14);
+      const y = Math.max(10, e.clientY - tipEl.offsetHeight - 12);
+      tipEl.style.left = x + "px";
+      tipEl.style.top = y + "px";
+    });
+    el.addEventListener("mouseleave", () => { tipEl.style.opacity = "0"; });
+  });
+}
+
+// ---------- Tab 切换 ----------
+const tabs = ["day", "week", "month"];
+function switchTab(name) {
+  tabs.forEach(t => {
+    document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
+  });
+  document.querySelectorAll("#tabBar button").forEach(btn => {
+    btn.classList.toggle("active", btn.getAttribute("data-tab") === name);
+  });
+}
+document.querySelectorAll("#tabBar button").forEach(btn => {
+  btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
+});
+
+// ---------- 单日选择器 ----------
+const days = DATA.days;
+let currentIdx = Math.max(0, days.findIndex(d => d.date === DATA.targetDate));
+if (currentIdx < 0) currentIdx = days.length - 1;
+
+document.getElementById("genSub").textContent =
+  `生成时间 ${DATA.generatedAt} · 包含近 ${days.length} 天本地数据，可自由切换任意一天`;
+
+const daySelect = document.getElementById("daySelect");
+days.slice().reverse().forEach((d, revIdx) => {
+  const realIdx = days.length - 1 - revIdx;
+  const opt = document.createElement("option");
+  opt.value = realIdx;
+  opt.textContent = `${d.date}（${d.weekday}）${d.screen > 0 ? " · " + fmtH(d.screen) + "h" : " · 无记录"}`;
+  daySelect.appendChild(opt);
+});
+daySelect.addEventListener("change", () => {
+  currentIdx = parseInt(daySelect.value, 10);
+  renderDay();
+});
+document.getElementById("prevDayBtn").addEventListener("click", () => {
+  if (currentIdx > 0) { currentIdx--; renderDay(); }
+});
+document.getElementById("nextDayBtn").addEventListener("click", () => {
+  if (currentIdx < days.length - 1) { currentIdx++; renderDay(); }
+});
+
+function jumpToDay(idx) {
+  currentIdx = idx;
+  switchTab("day");
+  renderDay();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+// ---------- SVG 绘制 ----------
+function svgBars24(day) {
+  const W = 780, H = 215, padL = 38, padB = 26, padT = 14;
+  const iw = W - padL - 8, ih = H - padB - padT;
+  const slot = iw / 24, bw = slot * 0.58;
+  const peak = Math.ceil(Math.max(...day.hourly_screen, 900) / 900) * 900;
+
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="100%">`;
+  for (let i = 0; i < 4; i++) {
+    const gy = padT + ih * i / 3;
+    const v = Math.round(peak * (1 - i / 3) / 60);
+    s += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - 8}" y2="${gy.toFixed(1)}" stroke="var(--line)" stroke-width="1"/>`;
+    s += `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="var(--ink-3)">${v}m</text>`;
+  }
+  day.hourly_screen.forEach((v, h) => {
+    const x = padL + h * slot + (slot - bw) / 2;
+    const bh = v <= 0 ? 0 : Math.max(3, ih * v / peak);
+    const y = padT + ih - bh;
+    const isNight = (h >= 22 || h < 6);
+    const col = v <= 0 ? "var(--surface-2)" : (isNight ? "var(--amber)" : (v / peak > 0.6 ? "var(--blue)" : "var(--accent)"));
+    const brk = day.hourly_breaks[h] || 0;
+    const tip = `${String(h).padStart(2, "0")}:00–${String(h).padStart(2, "0")}:59<br>用眼 <b>${fmtHM(v)}</b> · 休息 <b>${brk} 次</b>${isNight ? " · 🌙 深夜" : ""}`;
+    s += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="5" fill="${col}" data-tip="${tip}"/>`;
+    if (h % 3 === 0 || h === 23) {
+      s += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="11" fill="${isNight ? "var(--amber)" : "var(--ink-3)"}">${h}h</text>`;
+    }
+  });
+  s += `</svg>`;
+  return s;
+}
+
+function svgDonut(segs) {
+  const size = 216, thick = 26, r = (size - thick) / 2, c = 2 * Math.PI * r, cx = size / 2;
+  const total = segs.reduce((a, b) => a + b.val, 0) || 1;
+  let off = 0;
+  let s = `<svg viewBox="0 0 ${size} ${size}" width="100%">`;
+  s += `<circle cx="${cx}" cy="${cx}" r="${r.toFixed(1)}" fill="none" stroke="var(--surface-2)" stroke-width="${thick}"/>`;
+  segs.forEach(seg => {
+    if (seg.val <= 0) return;
+    const len = (seg.val / total) * c;
+    const draw = Math.max(len - (len > 8 ? 3 : 0), 0.8);
+    s += `<circle cx="${cx}" cy="${cx}" r="${r.toFixed(1)}" fill="none" stroke="${seg.color}" stroke-width="${thick}" stroke-dasharray="${draw.toFixed(1)} ${(c - draw).toFixed(1)}" stroke-dashoffset="${(-off).toFixed(1)}" transform="rotate(-90 ${cx} ${cx})" data-tip="${seg.label}：<b>${fmtHM(seg.val)}</b>（${pct(seg.val, total)}%）"/>`;
+    off += len;
+  });
+  s += `<text x="${cx}" y="${cx - 4}" text-anchor="middle" font-size="11.5" fill="var(--ink-3)">活跃总跨度</text>`;
+  s += `<text x="${cx}" y="${cx + 18}" text-anchor="middle" font-size="18" font-weight="650" fill="var(--ink)">${fmtH(total)}h</text>`;
+  s += `</svg>`;
+  return s;
+}
+
+function svgGauge(score, color) {
+  const W = 200, H = 136, cx = 100, cy = 114, r = 78, w = 16;
+  function arc(a1d, a2d, stroke) {
+    const a1 = a1d * Math.PI / 180, a2 = a2d * Math.PI / 180;
+    const x1 = cx + r * Math.cos(a1), y1 = cy - r * Math.sin(a1);
+    const x2 = cx + r * Math.cos(a2), y2 = cy - r * Math.sin(a2);
+    return `<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 0 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="${w}" stroke-linecap="round"/>`;
+  }
+  const ang = 180 * (1 - Math.min(Math.max(score, 0), 100) / 100);
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="100%">`;
+  s += arc(180, 0, "var(--surface-2)");
+  if (ang < 179.5) s += arc(180, ang, color);
+  s += `<text x="${cx - r}" y="${cy + 18}" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">0</text>`;
+  s += `<text x="${cx + r}" y="${cy + 18}" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">100</text>`;
+  s += `<text x="${cx}" y="${cy - 30}" text-anchor="middle" font-size="38" font-weight="700" fill="var(--ink)">${score}</text>`;
+  s += `<text x="${cx}" y="${cy - 8}" text-anchor="middle" font-size="11.5" fill="var(--ink-3)">眼疲劳风险分</text>`;
+  s += `</svg>`;
+  return s;
+}
+
+// ---------- 渲染 TAB 1: 单日详情 ----------
+function renderDay() {
+  const d = days[currentIdx];
+  daySelect.value = currentIdx;
+  document.getElementById("prevDayBtn").disabled = (currentIdx <= 0);
+  document.getElementById("nextDayBtn").disabled = (currentIdx >= days.length - 1);
+  document.getElementById("dayWeekday").textContent = `${d.labelDate} · ${d.weekday}`;
+
+  const g = gradeInfo(d.score);
+  const badge = document.getElementById("dayGradeBadge");
+  badge.style.background = g.bg;
+  badge.style.color = g.color;
+  badge.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:${g.color};display:inline-block"></span> 用眼状态 · ${g.grade}（${d.score}/100）`;
+
+  const restTotal = d.micro_rest + d.long_rest;
+  const bt = d.micro_t + d.long_t;
+  const bd = d.micro_c + d.long_c;
+  const nightPct = pct(d.night_screen, d.screen);
+
+  document.getElementById("dayKpis").innerHTML = `
+    <div class="kpi">
+      <div class="label">🖥️ 屏幕使用时间</div>
+      <div class="val">${fmtH(d.screen)}<span class="unit">小时</span></div>
+      <div class="foot">首次 ${d.first || "--:--"} · 末次 ${d.last || "--:--"} · 深夜 ${fmtHM(d.night_screen)} (${nightPct}%)</div>
+    </div>
+    <div class="kpi">
+      <div class="label">☕️ 休息总时长</div>
+      <div class="val">${Math.round(restTotal / 60)}<span class="unit">分钟</span></div>
+      <div class="foot">微休 ${fmtHM(d.micro_rest)} · 大休 ${fmtHM(d.long_rest)}</div>
+    </div>
+    <div class="kpi">
+      <div class="label">⏱️ 最长连续用眼</div>
+      <div class="val">${Math.round(d.longest / 60)}<span class="unit">分钟</span></div>
+      <div class="foot">共 ${d.sessions} 段会话${d.version < 2 ? " · v1 旧口径" : " · v2 真实连续口径"}</div>
+    </div>
+    <div class="kpi">
+      <div class="label">✅ 休息达成率</div>
+      <div class="val">${d.compliance !== null ? Math.round(d.compliance) : "--"}<span class="unit">%</span></div>
+      <div class="foot">完成 ${bd} / ${bt} 次休息</div>
+    </div>`;
+
+  const barsEl = document.getElementById("dayBars24");
+  barsEl.innerHTML = svgBars24(d);
+  bindTips(barsEl);
+
+  const srcMap = {
+    real: `数据来自实时秒级记账（统计区间 ${d.first || "--:--"} – ${d.last || "--:--"}）。`,
+    mixed: `数据由实时秒级记账与历史日志补齐合并而成。`,
+    log: `该日无实时统计文件，数据由 debug.log 事件回溯估算。`,
+    none: `当日暂无用眼记录。`
+  };
+  document.getElementById("daySourceNote").textContent = srcMap[d.source] || "";
+
+  // Donut + Legend
+  const segs = [
+    { label: "屏幕用眼", val: d.screen, color: "var(--blue)" },
+    { label: "大休息", val: d.long_rest, color: "var(--green)" },
+    { label: "微休息", val: d.micro_rest, color: "var(--accent)" },
+    { label: "离开 / 未用眼", val: d.away, color: "var(--ink-3)" }
+  ].filter(x => x.val > 0);
+  const donutEl = document.getElementById("dayDonut");
+  donutEl.innerHTML = svgDonut(segs.length ? segs : [{ label: "暂无数据", val: 1, color: "var(--surface-2)" }]);
+  bindTips(donutEl);
+
+  const sumSeg = segs.reduce((a, b) => a + b.val, 0) || 1;
+  document.getElementById("dayLegend").innerHTML = (segs.length ? segs : [{ label: "暂无数据", val: 0, color: "var(--surface-2)" }]).map(s => `
+    <div class="row">
+      <span class="sw" style="background:${s.color}"></span>
+      <span>${s.label}</span>
+      <span class="val"><b>${fmtHM(s.val)}</b> · ${pct(s.val, sumSeg)}%</span>
+    </div>`).join("");
+
+  // Dual-track bars + v2 behavior chips
+  const mRate = d.micro_t ? pct(d.micro_c, d.micro_t) : 0;
+  const lRate = d.long_t ? pct(d.long_c, d.long_t) : 0;
+  document.getElementById("dayBreakBars").innerHTML = `
+    <div class="bar-row">
+      <div class="top"><span>🌱 微休息（15秒泪膜重涂）</span><span class="sub">${d.micro_c} / ${d.micro_t} 次（${d.micro_t ? mRate + "%" : "—"}）</span></div>
+      <div class="track"><i style="width:${mRate}%;background:var(--accent)"></i></div>
+    </div>
+    <div class="bar-row">
+      <div class="top"><span>☕️ 大休息（深度恢复）</span><span class="sub">${d.long_c} / ${d.long_t} 次（${d.long_t ? lRate + "%" : "—"}）</span></div>
+      <div class="track"><i style="width:${lRate}%;background:var(--green)"></i></div>
+    </div>`;
+
+  const chips = [
+    `<span>😌 眨眼节律 <b>${d.blinks}</b> 次</span>`,
+    `<span>⏳ 推迟休息 <b>${d.micro_snoozed + d.long_snoozed}</b> 次</span>`,
+    `<span>⚡ 早退/跳过 <b>${d.micro_skipped_early + d.long_skipped}</b> 次</span>`,
+    `<span>🛡️ 会议/全屏避让 <b>${d.dnd_deferred}</b> 次</span>`
+  ];
+  document.getElementById("dayBehaviorChips").innerHTML = chips.map(c => `<div class="chip">${c}</div>`).join("");
+
+  // Risk gauge & breakdown
+  document.getElementById("dayGauge").innerHTML = svgGauge(d.score, g.color);
+  const p = d.parts;
+  const partList = [
+    { name: "总用眼时长", v: p.time, cap: 30, desc: fmtHM(d.screen) },
+    { name: "最长连续用眼", v: p.streak, cap: 25, desc: fmtHM(d.longest) },
+    { name: "休息缺口", v: p.rest, cap: 25, desc: d.compliance !== null ? `达成 ${Math.round(d.compliance)}%` : "无记录" },
+    { name: "深夜用眼", v: p.night, cap: 20, desc: fmtHM(d.night_screen) }
+  ];
+  document.getElementById("dayRiskParts").innerHTML = partList.map(item => {
+    const w = Math.min(100, Math.round(item.v / item.cap * 100));
+    const col = w < 40 ? "var(--green)" : (w < 70 ? "var(--amber)" : "var(--red)");
+    return `<div class="bar-row" style="margin-bottom:11px">
+      <div class="top"><span>${item.name}</span><span class="sub">${item.desc} · ${item.v}/${item.cap}</span></div>
+      <div class="track"><i style="width:${w}%;background:${col}"></i></div>
+    </div>`;
+  }).join("") + `<div class="note" style="margin-top:6px">${g.msg}</div>`;
+
+  // Today vs prev 7 days average
+  const prev7 = days.slice(Math.max(0, currentIdx - 7), currentIdx).filter(x => x.screen > 0);
+  const avg = fn => prev7.length ? prev7.reduce((a, b) => a + fn(b), 0) / prev7.length : null;
+  const compVals = prev7.filter(x => x.compliance !== null);
+  const avgComp = compVals.length ? compVals.reduce((a, b) => a + b.compliance, 0) / compVals.length : null;
+
+  const cmpItems = [
+    { name: "用眼时长", t: d.screen / 3600, a: avg(x => x.screen / 3600), fmt: v => v.toFixed(1) + " 小时", col: "var(--blue)" },
+    { name: "深夜用眼", t: d.night_screen / 3600, a: avg(x => x.night_screen / 3600), fmt: v => v.toFixed(1) + " 小时", col: "var(--amber)" },
+    { name: "眼疲劳风险分", t: d.score, a: avg(x => x.score), fmt: v => Math.round(v) + " 分", col: g.color },
+    { name: "休息达成率", t: d.compliance, a: avgComp, fmt: v => Math.round(v) + "%", col: "var(--green)" }
+  ];
+  document.getElementById("dayCompare").innerHTML = cmpItems.map(c => {
+    const scale = Math.max(c.t || 0, c.a || 0, 0.1);
+    const w1 = c.t !== null ? Math.round(c.t / scale * 100) : 0;
+    const w2 = c.a !== null ? Math.round(c.a / scale * 100) : 0;
+    return `<div style="margin-bottom:15px">
+      <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:5px">
+        <span>${c.name}</span>
+        <span style="color:var(--ink-2)">当日 <b style="color:var(--ink)">${c.t !== null ? c.fmt(c.t) : "--"}</b> · 近7日均 ${c.a !== null ? c.fmt(c.a) : "--"}</span>
+      </div>
+      <div class="track" style="height:7px;margin-bottom:4px"><i style="width:${w1}%;background:${c.col}"></i></div>
+      <div class="track" style="height:7px"><i style="width:${w2}%;background:var(--ink-3);opacity:0.45"></i></div>
+    </div>`;
+  }).join("");
+
+  // Apple ScreenTime card
+  const stEl = document.getElementById("dayScreenTimeCard");
+  if (!d.screentime) {
+    stEl.innerHTML = `<div class="card-title"><h3>Apple 屏幕使用时间 · 分应用明细</h3><span class="meta">可选增强模块</span></div>
+      <div class="note" style="margin-top:0">当前未读取到 macOS <code>knowledgeC.db</code> 分应用数据。如需开启，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中授权运行终端或 RestReminder，然后运行 <code>python3 ~/Library/Application\\ Support/RestReminder/tools/screentime.py --days 7</code>。</div>`;
+  } else {
+    const st = d.screentime;
+    const apps = (st.apps || []).slice(0, 6);
+    const peakA = Math.max(...apps.map(a => a.seconds), 1);
+    const rows = apps.map((a, i) => `
+      <div class="app-row">
+        <span class="nm" title="${a.bundle}">${a.name}</span>
+        <span class="bar"><i style="width:${Math.round(a.seconds / peakA * 100)}%;background:${i === 0 ? "var(--blue)" : "var(--accent)"}"></i></span>
+        <span class="tm">${fmtHM(a.seconds)}</span>
+        <span class="pc">${pct(a.seconds, st.totalSeconds)}%</span>
+      </div>`).join("");
+    stEl.innerHTML = `<div class="card-title"><h3>Apple 屏幕使用时间 · 分应用明细</h3><span class="meta">${st.appCount || 0} 个应用 · 切换 ${st.switches || 0} 次</span></div>
+      <div style="font-size:26px;font-weight:650;margin-bottom:10px">${fmtH(st.totalSeconds)} <span style="font-size:13px;font-weight:400;color:var(--ink-3)">小时 · 系统前台口径（本工具在场口径 ${fmtHM(d.screen)}）</span></div>
+      ${rows}`;
+  }
+}
+
+// ---------- 渲染 TAB 2: 近 7 天周报 ----------
+function renderWeek() {
+  const wk = days.slice(-7);
+  const active = wk.filter(d => d.screen > 0);
+  const totScreen = wk.reduce((a, b) => a + b.screen, 0);
+  const totNight = wk.reduce((a, b) => a + b.night_screen, 0);
+  const totMicroC = wk.reduce((a, b) => a + b.micro_c, 0);
+  const totLongC = wk.reduce((a, b) => a + b.long_c, 0);
+  const totDnd = wk.reduce((a, b) => a + b.dnd_deferred, 0);
+  const compDays = active.filter(d => d.compliance !== null);
+  const avgComp = compDays.length ? Math.round(compDays.reduce((a, b) => a + b.compliance, 0) / compDays.length) : 0;
+  const avgDaily = active.length ? totScreen / active.length : 0;
+
+  document.getElementById("weekKpis").innerHTML = `
+    <div class="kpi">
+      <div class="label">🗓️ 近 7 天总用眼</div>
+      <div class="val">${fmtH(totScreen)}<span class="unit">小时</span></div>
+      <div class="foot">活跃 ${active.length} 天 · 日均 ${fmtHM(avgDaily)}</div>
+    </div>
+    <div class="kpi">
+      <div class="label">🌙 深夜用眼累计</div>
+      <div class="val">${fmtH(totNight)}<span class="unit">小时</span></div>
+      <div class="foot">占本周用眼 ${pct(totNight, totScreen)}%（22:00–06:00）</div>
+    </div>
+    <div class="kpi">
+      <div class="label">✅ 周均休息达成率</div>
+      <div class="val">${avgComp}<span class="unit">%</span></div>
+      <div class="foot">完成微休 ${totMicroC} 次 · 大休 ${totLongC} 次</div>
+    </div>
+    <div class="kpi">
+      <div class="label">🛡️ 智能防打扰护航</div>
+      <div class="val">${totDnd}<span class="unit">次</span></div>
+      <div class="foot">会议/通话/全屏自动顺延不打断</div>
+    </div>`;
+
+  // 7日堆叠柱图（日间 vs 深夜）
+  const W = 500, H = 220, padL = 34, padB = 28, padT = 16;
+  const iw = W - padL - 10, ih = H - padB - padT;
+  const peak = Math.max(...wk.map(d => d.screen), 3600) * 1.15;
+  const slot = iw / wk.length, bw = slot * 0.5;
+  let stackSvg = `<svg viewBox="0 0 ${W} ${H}" width="100%">`;
+  for (let i = 0; i < 4; i++) {
+    const gy = padT + ih * i / 3;
+    const hVal = (peak * (1 - i / 3) / 3600).toFixed(0);
+    stackSvg += `<line x1="${padL}" y1="${gy}" x2="${W - 8}" y2="${gy}" stroke="var(--line)"/>`;
+    stackSvg += `<text x="${padL - 7}" y="${gy + 4}" text-anchor="end" font-size="10.5" fill="var(--ink-3)">${hVal}h</text>`;
+  }
+  wk.forEach((d, idx) => {
+    const realIdx = days.length - wk.length + idx;
+    const x = padL + idx * slot + (slot - bw) / 2;
+    const daySec = Math.max(0, d.screen - d.night_screen);
+    const totalH = ih * d.screen / peak;
+    const nightH = ih * d.night_screen / peak;
+    const dayH = Math.max(0, totalH - nightH);
+    const yTop = padT + ih - totalH;
+    const tip = `${d.date}（${d.weekday}）<br>总计 <b>${fmtHM(d.screen)}</b><br>日间 ${fmtHM(daySec)} · 深夜 ${fmtHM(d.night_screen)}`;
+    stackSvg += `<g style="cursor:pointer" onclick="jumpToDay(${realIdx})" data-tip="${tip}">`;
+    if (nightH > 0) {
+      stackSvg += `<rect x="${x}" y="${yTop}" width="${bw}" height="${nightH}" rx="4" fill="var(--amber)"/>`;
+    }
+    if (dayH > 0) {
+      stackSvg += `<rect x="${x}" y="${yTop + nightH}" width="${bw}" height="${dayH}" rx="4" fill="var(--blue)"/>`;
+    }
+    stackSvg += `<text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${d.shortDate}</text></g>`;
+  });
+  stackSvg += `</svg>`;
+  const stBox = document.getElementById("weekStackChart");
+  stBox.innerHTML = stackSvg;
+  bindTips(stBox);
+
+  // 7日风险分与达成率双折线
+  let riskSvg = `<svg viewBox="0 0 ${W} ${H}" width="100%">`;
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + ih * i / 4;
+    riskSvg += `<line x1="${padL}" y1="${gy}" x2="${W - 8}" y2="${gy}" stroke="var(--line)"/>`;
+    riskSvg += `<text x="${padL - 7}" y="${gy + 4}" text-anchor="end" font-size="10.5" fill="var(--ink-3)">${100 - i * 25}</text>`;
+  }
+  const stepX = iw / Math.max(wk.length - 1, 1);
+  const px = i => padL + i * stepX;
+  const py = v => padT + ih * (1 - Math.min(100, Math.max(0, v)) / 100);
+
+  const riskPts = wk.map((d, i) => `${px(i).toFixed(1)},${py(d.score).toFixed(1)}`).join(" ");
+  const compPts = wk.map((d, i) => `${px(i).toFixed(1)},${py(d.compliance ?? 0).toFixed(1)}`).join(" ");
+  riskSvg += `<polyline points="${compPts}" fill="none" stroke="var(--green)" stroke-width="2.3" stroke-dasharray="5 4"/>`;
+  riskSvg += `<polyline points="${riskPts}" fill="none" stroke="var(--amber)" stroke-width="2.6"/>`;
+  wk.forEach((d, i) => {
+    const tip = `${d.date}（${d.weekday}）<br>风险分 <b>${d.score}</b> · 休息达成率 <b>${d.compliance !== null ? Math.round(d.compliance) + "%" : "—"}</b>`;
+    riskSvg += `<circle cx="${px(i)}" cy="${py(d.score)}" r="4.5" fill="var(--amber)" data-tip="${tip}"/>`;
+    riskSvg += `<circle cx="${px(i)}" cy="${py(d.compliance ?? 0)}" r="4" fill="var(--green)" data-tip="${tip}"/>`;
+    riskSvg += `<text x="${px(i)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${d.shortDate}</text>`;
+  });
+  riskSvg += `</svg>`;
+  const rBox = document.getElementById("weekRiskChart");
+  rBox.innerHTML = riskSvg;
+  bindTips(rBox);
+
+  // 周度自动洞察
+  const hourSums = Array(24).fill(0);
+  wk.forEach(d => d.hourly_screen.forEach((v, h) => hourSums[h] += v));
+  const peakHour = hourSums.indexOf(Math.max(...hourSums));
+  const heaviest = active.slice().sort((a, b) => b.screen - a.screen)[0];
+  const healthiest = active.slice().sort((a, b) => a.score - b.score)[0];
+
+  const insights = [
+    {
+      ico: "⏰",
+      title: `本周最高频用眼时段：${String(peakHour).padStart(2, "0")}:00 – ${String(peakHour).padStart(2, "0")}:59`,
+      body: `近 7 天在该小时累计用眼 ${fmtHM(hourSums[peakHour])}。${peakHour >= 22 || peakHour < 6 ? "属于深夜高负荷窗口，强烈建议开启自动「琥珀暖夜」护眼模式。" : "在该时段配合 15 分钟微休息最能降低干眼积累。"}`
+    },
+    {
+      ico: "🌙",
+      title: `深夜用眼占比 ${pct(totNight, totScreen)}%（共 ${fmtHM(totNight)}）`,
+      body: pct(totNight, totScreen) >= 25
+        ? "夜间盯着高对比屏幕会显著降低眨眼率并抑制褪黑素，22:00 后自动切暖光与 4-7-8 呼吸能有效减压。"
+        : "作息节律较为健康，夜间蓝光暴露控制良好。"
+    },
+    {
+      ico: "🏆",
+      title: healthiest ? `护眼最佳日：${healthiest.date}（风险 ${healthiest.score}）` : "继续积累本周数据",
+      body: heaviest ? `负荷最高日为 ${heaviest.date}（用眼 ${fmtHM(heaviest.screen)}）。可点击上方柱状图对比这两天的休息节奏差异。` : ""
+    },
+    {
+      ico: "💡",
+      title: `周均休息达成率 ${avgComp}%`,
+      body: avgComp < 65
+        ? "建议开启「休息前 15 秒悬浮预热条」与「2 秒防误触保护」：手头忙时先点 +2 分钟推迟，而不是直接跳过，达成率会大幅提升。"
+        : "休息节律执行得非常稳定，眼睛的泪膜重涂得到了持续保障。"
+    }
+  ];
+  document.getElementById("weekInsights").innerHTML = insights.map(it => `
+    <div class="insight">
+      <div class="ico">${it.ico}</div>
+      <div><b>${it.title}</b><p>${it.body}</p></div>
+    </div>`).join("");
+}
+
+// ---------- 渲染 TAB 3: 30 天趋势与 14 天深夜热力图 ----------
+function renderMonth() {
+  // 14 天 × 24 小时热力图
+  const recent14 = days.slice(-14).reverse();
+  let hm = `<div class="heatmap">`;
+  hm += `<div class="hm-head">日期</div>`;
+  for (let h = 0; h < 24; h++) {
+    const isNight = (h >= 22 || h < 6);
+    hm += `<div class="hm-head ${isNight ? "night" : ""}">${h}</div>`;
+  }
+  hm += `<div class="hm-head">合计</div>`;
+
+  recent14.forEach(d => {
+    const realIdx = days.findIndex(x => x.date === d.date);
+    hm += `<div class="hm-date" onclick="jumpToDay(${realIdx})">${d.shortDate} ${d.weekday.slice(1)}</div>`;
+    for (let h = 0; h < 24; h++) {
+      const v = d.hourly_screen[h] || 0;
+      const ratio = Math.min(1, v / 3600);
+      const isNight = (h >= 22 || h < 6);
+      let bg = "var(--surface-2)";
+      if (v > 0) {
+        const alpha = (0.18 + ratio * 0.82).toFixed(2);
+        bg = isNight ? `rgba(235, 145, 40, ${alpha})` : `rgba(20, 168, 160, ${alpha})`;
+      }
+      const tip = `${d.date} ${String(h).padStart(2, "0")}:00<br>用眼 <b>${fmtHM(v)}</b>${isNight ? " · 🌙 深夜" : ""}`;
+      hm += `<div class="hm-cell" style="background:${bg}" onclick="jumpToDay(${realIdx})" data-tip="${tip}"></div>`;
+    }
+    hm += `<div class="hm-sum">${fmtH(d.screen)}h</div>`;
+  });
+  hm += `</div>`;
+  const hmBox = document.getElementById("circadianHeatmap");
+  hmBox.innerHTML = hm;
+  bindTips(hmBox);
+
+  // 30 天折线趋势
+  const W = 820, H = 240, padL = 36, padR = 14, padB = 28, padT = 16;
+  const iw = W - padL - padR, ih = H - padB - padT;
+  const hrs = days.map(d => d.screen / 3600);
+  const peak = Math.max(...hrs, 2) * 1.2;
+  const step = iw / Math.max(days.length - 1, 1);
+  const px = i => padL + i * step;
+  const py = v => padT + ih - ih * (v / peak);
+
+  let tr = `<svg viewBox="0 0 ${W} ${H}" width="100%">
+    <defs><linearGradient id="mGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+    </linearGradient></defs>`;
+  for (let i = 0; i < 4; i++) {
+    const gy = padT + ih * i / 3;
+    const val = (peak * (1 - i / 3)).toFixed(0);
+    tr += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--line)"/>`;
+    tr += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" font-size="11" fill="var(--ink-3)">${val}h</text>`;
+  }
+  const poly = days.map((d, i) => `${px(i).toFixed(1)},${py(d.screen / 3600).toFixed(1)}`).join(" ");
+  const area = `${padL},${padT + ih} ${poly} ${px(days.length - 1).toFixed(1)},${padT + ih}`;
+  tr += `<polygon points="${area}" fill="url(#mGrad)"/>`;
+  tr += `<polyline points="${poly}" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>`;
+  days.forEach((d, i) => {
+    const isReal = d.source === "real" || d.source === "mixed";
+    const fill = isReal ? "var(--accent)" : "var(--surface)";
+    const tip = `${d.date}（${d.weekday}）<br>用眼 <b>${fmtHM(d.screen)}</b> · 风险分 <b>${d.score}</b><br>点击查看当日详情`;
+    tr += `<circle cx="${px(i).toFixed(1)}" cy="${py(d.screen / 3600).toFixed(1)}" r="${i === days.length - 1 ? 5.5 : 4}" fill="${fill}" stroke="var(--accent)" stroke-width="2" style="cursor:pointer" onclick="jumpToDay(${i})" data-tip="${tip}"/>`;
+    if (days.length <= 16 || i % 3 === 0 || i === days.length - 1) {
+      tr += `<text x="${px(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10.5" fill="var(--ink-3)">${d.shortDate}</text>`;
+    }
+  });
+  tr += `</svg>`;
+  const trBox = document.getElementById("monthTrend");
+  trBox.innerHTML = tr;
+  bindTips(trBox);
+}
+
+renderDay();
+renderWeek();
+renderMonth();
+</script>
 </body>
 </html>
 """
 
 
-# ---------- 主流程 ----------
-
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="RestReminder 2.0 交互式用眼播报生成器")
     ap.add_argument("--date", default=None, help="YYYY-MM-DD，默认今天")
-    ap.add_argument("--days", type=int, default=14, help="趋势窗口天数")
+    ap.add_argument("--days", type=int, default=30, help="嵌入趋势窗口天数（默认 30）")
     ap.add_argument("--out", default=None, help="输出 html 路径")
     args = ap.parse_args()
 
     today = dt.date.today()
     target = dt.date.fromisoformat(args.date) if args.date else today
+    key = target.isoformat()
 
+    refresh_screentime(key)
     log_days = parse_log()
 
-    key = target.isoformat()
-    refresh_screentime(key)
-    real = read_stats(key)
-    est = log_days.get(key)
-    day = merge(real, est) or blank_day(key)
-
-    # 趋势
-    trend = []
-    for i in range(args.days - 1, -1, -1):
-        d0 = target - dt.timedelta(days=i)
-        k = d0.isoformat()
-        r = read_stats(k)
-        e = log_days.get(k)
-        m = merge(r, e)
-        hours = (m["screen"] / 3600) if m and m["screen"] else 0.0
-        trend.append((d0.strftime("%m/%d"), hours, bool(r and r["screen"] > 0)))
-
-    derived = derive(day)
-
-    # 近 7 天（不含今天），用于「今日 vs 日均」对比
-    recent = []
-    for i in range(1, 8):
-        d0 = target - dt.timedelta(days=i)
-        k = d0.isoformat()
-        m = merge(read_stats(k), log_days.get(k))
-        if m and m["screen"] > 0:
-            recent.append(derive(m))
-
-    # 数据来源说明
-    src = day.get("source")
-    if src == "real":
-        note = ("数据来自新版实时记账（每秒累积），统计区间 "
-                f"{hhmm(day['first'])} – {hhmm(day['last'])}。")
-    elif src == "mixed":
-        note = ("今日数据 = 新版实时记账 + 旧日志回溯补齐（同一小时取较大值）。"
-                f"新版从 {hhmm((read_stats(key) or {}).get('first'))} 起开始精确记账，之前的时段由日志估算。")
-    elif src == "log":
-        note = "该日无实时记账文件，数据由 debug.log 的在场判定事件回溯估算，仅供参考。"
-    else:
-        note = "暂无该日数据 —— app 可能未运行或统计文件已被清理。"
-
-    html = build_html(day, derived, trend, target, note, recent, read_screentime(key))
+    payload = build_payload(target, max(14, args.days), log_days)
+    safe_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    html = HTML_TEMPLATE.replace("__PAYLOAD_JSON__", safe_json)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = Path(args.out) if args.out else OUT_DIR / f"{key}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
 
-    print(f"已生成：{out}")
-    print(f"  用眼 {fmt_hm(derived['screen'])} · 休息 {fmt_hm(derived['rest'])} · "
-          f"状态 {derived['grade']}（{derived['score']}/100）")
+    today_rec = payload["days"][-1]
+    print(f"已生成交互式用眼播报：{out}")
+    print(f"  日期 {key} · 用眼 {fmt_hm(today_rec['screen'])} · 深夜 {fmt_hm(today_rec['night_screen'])} · 风险 {today_rec['score']}/100")
 
 
 if __name__ == "__main__":

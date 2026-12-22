@@ -8,7 +8,7 @@ MACOS_DIR="$APP_DIR/Contents/MacOS"
 RESOURCES_DIR="$APP_DIR/Contents/Resources"
 CACHE_DIR="$DIR/cache"
 
-echo "==> Building $APP_NAME..."
+echo "==> Building $APP_NAME (v2.0.0)..."
 
 mkdir -p "$MACOS_DIR"
 mkdir -p "$RESOURCES_DIR"
@@ -19,19 +19,23 @@ cp "$DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 swiftc -O \
     -module-cache-path "$CACHE_DIR" \
     -target arm64-apple-macosx13.0 \
+    -framework Cocoa \
+    -framework SwiftUI \
+    -framework Metal \
+    -framework QuartzCore \
     -framework IOKit \
     -framework AVFoundation \
+    -framework CoreMediaIO \
+    -framework CoreAudio \
     -o "$MACOS_DIR/RestReminder" \
     "$DIR/Sources/"*.swift
 
-# 循环影片是可选的：有就拷进 bundle，没有就跳过 —— app 会自动退回「真熄屏」行为，
-# 不会因为缺资源起不来。
 if [ -f "$DIR/assets/rest-loop.mp4" ]; then
     cp "$DIR/assets/rest-loop.mp4" "$RESOURCES_DIR/rest-loop.mp4"
-    echo "==> 已打包循环影片 rest-loop.mp4 ($(du -h "$DIR/assets/rest-loop.mp4" | cut -f1))"
+    echo "==> 已打包回退循环影片 rest-loop.mp4 ($(du -h "$DIR/assets/rest-loop.mp4" | cut -f1))"
 else
     rm -f "$RESOURCES_DIR/rest-loop.mp4"
-    echo "==> 未找到 assets/rest-loop.mp4 —— 本次构建不含循环影片，将退回真熄屏"
+    echo "==> 未找到 assets/rest-loop.mp4 —— 将仅使用 4K Metal 实时呼吸引擎 / 真熄屏"
 fi
 
 echo "==> Signing $APP_NAME..."

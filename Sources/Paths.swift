@@ -4,15 +4,13 @@ import Foundation
 //
 // 程序自己产生的所有数据都落在 macOS 的标准位置，源码目录里一个字都不写。
 //
-// 这样做有两个好处：
-//   1. 符合 macOS 习惯 —— ~/Library 归用户数据，app 包里只放代码；
-//   2. 仓库可以直接开源，clone 下来不用改任何路径。
-//
 // 目录结构：
 //   ~/Library/Application Support/RestReminder/
-//     stats/YYYY-MM-DD.json          每秒记账的原始数据
+//     bin/RestReminder               常驻可执行文件（LaunchAgent 与启动器使用）
+//     rest-loop.mp4                  经典循环影片（Metal 不可用或用户切换时的回退素材）
+//     stats/YYYY-MM-DD.json          每秒记账的原始数据（v1/v2 兼容）
 //     screentime/YYYY-MM-DD.json     从 knowledgeC.db 读出的 Apple 屏幕使用时间
-//     reports/YYYY-MM-DD.html        生成的播报
+//     reports/YYYY-MM-DD.html        生成的交互式用眼播报
 //     tools/{daily_report,screentime}.py   由 install.sh 安装
 //   ~/Library/Logs/RestReminder/debug.log
 enum Paths {
@@ -36,6 +34,8 @@ enum Paths {
         return url.path
     }()
 
+    static var binDir: String { support + "/bin" }
+    static var binExecutable: String { binDir + "/RestReminder" }
     static var statsDir: String { support + "/stats" }
     static var screentimeDir: String { support + "/screentime" }
     static var reportsDir: String { support + "/reports" }
