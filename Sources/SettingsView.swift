@@ -247,8 +247,9 @@ struct SettingsView: View {
                     Text("提前预警时长")
                     Spacer()
                     Picker("", selection: $state.preBreakWarningSeconds) {
+                        Text("5 秒（推荐）").tag(5)
                         Text("10 秒").tag(10)
-                        Text("15 秒（推荐）").tag(15)
+                        Text("15 秒").tag(15)
                         Text("20 秒").tag(20)
                     }
                     .labelsHidden()

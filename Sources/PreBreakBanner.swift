@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - 休息前悬浮倒计时预热条（Non-Activating Floating Pill）
 //
 // 解决「到点突然全屏弹出打断思路 & 正在打字被误触取消」的核心痛点：
-//   · 提前 10~20 秒在当前活跃屏幕顶部轻柔滑入一个磨砂玻璃胶囊条
+//   · 提前 5~20 秒（默认 5 秒）在当前活跃屏幕顶部轻柔滑入一个磨砂玻璃胶囊条
 //   · 不抢键盘焦点（.nonactivatingPanel），手头正在写的代码/文档照常输入
 //   · 一键选择：推迟 2 分 / 推迟 5 分 / 立即开始 / 跳过本轮
 
@@ -201,7 +201,7 @@ final class PreBreakBanner {
 
     init(kind: PreBreakKind, leadSeconds: Int) {
         self.kind = kind
-        self.leadSeconds = max(5, leadSeconds)
+        self.leadSeconds = max(3, leadSeconds)
     }
 
     func present() {

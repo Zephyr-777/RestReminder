@@ -216,7 +216,7 @@ final class AppState: ObservableObject {
         blinkHaloEnabled = boolVal(ConfigKeys.blinkHaloEnabled, false)
 
         preBreakWarningEnabled = boolVal(ConfigKeys.preBreakWarningEnabled, true)
-        preBreakWarningSeconds = max(5, intVal(ConfigKeys.preBreakWarningSeconds, 15))
+        preBreakWarningSeconds = max(3, intVal(ConfigKeys.preBreakWarningSeconds, 5))
 
         smartDNDEnabled = boolVal(ConfigKeys.smartDNDEnabled, true)
         smartDNDAvoidCamera = boolVal(ConfigKeys.smartDNDAvoidCamera, true)
@@ -275,7 +275,7 @@ final class AppState: ObservableObject {
         blinkIntervalMinutes = max(1, intVal(ConfigKeys.blinkIntervalMinutes, 5))
         blinkHaloEnabled = boolVal(ConfigKeys.blinkHaloEnabled, false)
         preBreakWarningEnabled = boolVal(ConfigKeys.preBreakWarningEnabled, true)
-        preBreakWarningSeconds = max(5, intVal(ConfigKeys.preBreakWarningSeconds, 15))
+        preBreakWarningSeconds = max(3, intVal(ConfigKeys.preBreakWarningSeconds, 5))
         smartDNDEnabled = boolVal(ConfigKeys.smartDNDEnabled, true)
         smartDNDAvoidCamera = boolVal(ConfigKeys.smartDNDAvoidCamera, true)
         smartDNDAvoidMic = boolVal(ConfigKeys.smartDNDAvoidMic, true)

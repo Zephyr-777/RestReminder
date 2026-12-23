@@ -814,26 +814,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // 优先级 1：大休息到点
-        if longBreakEnabled && activeSeconds >= targetMinutes * 60 {
-            if let reason = dndReason {
-                deferBreak(kind: .long, reason: reason)
-            } else {
+        let preLead = appState.preBreakWarningEnabled ? appState.preBreakWarningSeconds : 0
+
+        // 优先级 1：大休息（开启预热条时提前 preLead 秒浮出，刚好在倒计时归零时切入休息）
+        if longBreakEnabled {
+            let longTarget = targetMinutes * 60
+            let longTriggerAt = max(1, longTarget - preLead)
+            if dndReason != nil {
+                if activeSeconds >= longTarget {
+                    deferBreak(kind: .long, reason: dndReason!)
+                    syncAppState()
+                    return
+                }
+            } else if activeSeconds >= longTriggerAt {
                 dispatchBreak(kind: .long)
+                syncAppState()
+                return
             }
-            syncAppState()
-            return
         }
 
-        // 优先级 2：微休息到点
-        if microBreakEnabled && microBreakActiveSeconds >= microBreakIntervalMinutes * 60 {
-            if let reason = dndReason {
-                deferBreak(kind: .micro, reason: reason)
-            } else {
+        // 优先级 2：微休息（开启预热条时提前 preLead 秒浮出，刚好在倒计时归零时切入微休息）
+        if microBreakEnabled {
+            let microTarget = microBreakIntervalMinutes * 60
+            let microTriggerAt = max(1, microTarget - preLead)
+            if dndReason != nil {
+                if microBreakActiveSeconds >= microTarget {
+                    deferBreak(kind: .micro, reason: dndReason!)
+                    syncAppState()
+                    return
+                }
+            } else if microBreakActiveSeconds >= microTriggerAt {
                 dispatchBreak(kind: .micro)
+                syncAppState()
+                return
             }
-            syncAppState()
-            return
         }
 
         updateStatusIcon()
